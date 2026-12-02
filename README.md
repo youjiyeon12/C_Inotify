@@ -19,11 +19,13 @@
 cd C_Inotify
 make                    # 필요한 패키지 설치 → 빌드 → 실행 (실행한 폴더에서 시작)
 make DIR=~/test1        # 그 폴더를 바로 열어서 실행
-make test               # 자가 검사 → "all passed"
+make test               # 자가 검사 → "all passed" + 화면 테스트 → "Totals: N passed, 0 failed"
 ```
 
 설치되는 것: `g++` `cmake` `qt6-base-dev`(없으면 `qtbase5-dev`) `fonts-noto-cjk` — 이미 있으면 건너뜁니다.
 WSL에서는 감시 폴더를 리눅스 쪽(`~/…`)에 두세요. `/mnt/c`, `/mnt/d` 같은 Windows 드라이브는 inotify 이벤트가 오지 않습니다.
+
+**VirtualBox의 Ubuntu**에서도 똑같이 `make`로 실행됩니다(데스크톱 화면이 있으니 WSLg 같은 준비가 필요 없음). 단, 호스트와 같이 쓰는 **공유 폴더**(`/media/sf_…`, vboxsf)는 호스트 쪽에서 바꾼 것이 inotify로 오지 않으니 감시 폴더는 VM 안(`~/…`)에 두세요.
 
 ## 화면
 
@@ -132,7 +134,7 @@ rm -r src                # 안쪽부터 차례로 삭제
 ```
 
 4. **변경사항** 탭에서 바뀐 파일과 바뀐 줄을 확인하고, `지금부터 다시`로 기준을 새로 잡습니다.
-5. **탐색기** 탭에서 `src`에 들어갔다 나와도 감시가 그대로인지, 바로가기 `홈`을 누르면 감시 폴더가 바뀌는지 확인합니다.
+5. **탐색기** 탭에서 `src`에 들어갔다 나와도 감시가 그대로인지, 바로가기 `홈`으로 가면 감시는 그대로이고 `이 폴더 감시하기`를 눌러야 바뀌는지 확인합니다.
 
 ## 구조
 
@@ -150,6 +152,9 @@ src/MainWindow.*      화면. inotify fd를 QSocketNotifier로 Qt 이벤트 루�
 src/main.cpp          실행 시작점 (로그 열기, 한국어 번역 로드)
 third_party/miniz/    ZIP 풀기 라이브러리 (miniz 3.1.0, 퍼블릭 도메인 / MIT)
 tests/core_test.cpp   자가 검사: 감시 · 추적 · 줄/글자 비교 · 합치기 · 오피스 · 하드웨어 · 로그 (실제 inotify로 확인)
+tests/gui_test.cpp    화면 테스트 (Qt Test, offscreen): 탐색기 ".." · 뒤로 버튼 · 검색 · 표시, 감시 대상 고르기
+                      (밖으로 가도 유지 · 이 폴더 감시하기 · 하위로 좁히면 변경사항 유지 · 중지/시작),
+                      빼고 보는 폴더 목록 창과 "이 폴더도 감시하기"
 ```
 
 기술: C++17 · Linux inotify · Qt 6 (Qt 5.15도 빌드 가능) · CMake · POSIX 스레드

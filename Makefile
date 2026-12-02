@@ -1,6 +1,6 @@
 # 한 번에: make            (필요한 패키지 없으면 설치 → 빌드 → 실행, 실행한 폴더에서 시작)
 #          make DIR=~/폴더  (그 폴더를 바로 열어서 실행)
-#          make test        (핵심 기능 자가 검사)
+#          make test        (핵심 기능 자가 검사 + 화면 테스트)
 BUILD := build
 DIR   ?=
 
@@ -23,6 +23,7 @@ build: deps
 
 test: build
 	./$(BUILD)/core_test
+	@if [ -x ./$(BUILD)/gui_test ]; then QT_QPA_PLATFORM=offscreen ./$(BUILD)/gui_test; fi
 
 clean:
 	rm -rf $(BUILD)

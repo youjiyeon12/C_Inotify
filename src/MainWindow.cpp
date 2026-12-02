@@ -368,8 +368,10 @@ MainWindow::MainWindow(QWidget* parent)
     connect(browser_, &FileBrowser::fileActivated, this, &MainWindow::openFile);
     // 페이지 2: 실시간 목록
     events_ = makeList("실시간 이벤트 목록", 84);  // "이름 변경"이 들어가는 폭
+    events_->setObjectName("events");               // (화면 테스트에서 찾는 이름)
     // 페이지 3: 바뀐 파일 + 바뀐 줄
     changes_ = makeList("바뀐 파일 목록", 96);
+    changes_->setObjectName("changes");
     connect(changes_, &QListWidget::currentRowChanged, this, &MainWindow::showChangeDiff);
     diffView_ = new QTextEdit;
     diffView_->setReadOnly(true);
