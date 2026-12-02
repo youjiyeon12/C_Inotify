@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QHeaderView>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QScrollBar>
@@ -15,7 +16,7 @@
 #include "LiveFeed.h"
 
 namespace {
-enum Roles { PathRole = Qt::UserRole, IsDirRole };
+enum Roles { PathRole = Qt::UserRole, IsDirRole, IsUpRole };
 enum Cols { ColName, ColSize, ColTime, ColMark };
 
 // 폴더 · 파일 아이콘 (같은 굵기의 선으로 직접 그림)
@@ -58,8 +59,11 @@ class Item : public QTreeWidgetItem {
 public:
     using QTreeWidgetItem::QTreeWidgetItem;
     bool operator<(const QTreeWidgetItem& o) const override {
+        bool asc = treeWidget()->header()->sortIndicatorOrder() == Qt::AscendingOrder;
+        bool ua = data(0, IsUpRole).toBool(), ub = o.data(0, IsUpRole).toBool();
+        if (ua != ub) return asc ? ua : ub;  // ".." (상위 폴더)는 어떻게 정렬해도 맨 위
         bool a = data(0, IsDirRole).toBool(), b = o.data(0, IsDirRole).toBool();
-        if (a != b) return treeWidget()->header()->sortIndicatorOrder() == Qt::AscendingOrder ? a : b;
+        if (a != b) return asc ? a : b;
         int col = treeWidget()->sortColumn();
         if (col == ColSize || col == ColTime) {
             auto x = data(col, Qt::UserRole + 10).toLongLong(), y = o.data(col, Qt::UserRole + 10).toLongLong();
@@ -95,6 +99,17 @@ FileBrowser::FileBrowser(QWidget* parent) : QWidget(parent) {
         if (it->data(0, IsDirRole).toBool()) emit folderActivated(path);
         else emit fileActivated(path);
     });
+    // 마우스 뒤로 버튼(엄지 버튼)도 상위 폴더로
+    tree_->viewport()->installEventFilter(this);
+}
+
+bool FileBrowser::eventFilter(QObject* obj, QEvent* e) {
+    if (e->type() == QEvent::MouseButtonPress && static_cast<QMouseEvent*>(e)->button() == Qt::BackButton) {
+        QDir d(folder_);
+        if (!folder_.isEmpty() && folder_ != "/" && d.cdUp()) emit folderActivated(d.absolutePath());
+        return true;
+    }
+    return QWidget::eventFilter(obj, e);
 }
 
 bool FileBrowser::setFolder(const QString& absPath) {
@@ -131,6 +146,17 @@ void FileBrowser::fill() {
         it->setForeground(ColName, QColor("#8A7A6E"));
     }
     static const QIcon dirIcon = entryIcon(true), fileIcon = entryIcon(false);
+    // 윈도우 탐색기처럼 맨 위에 ".." 줄: 두 번 누르면 상위 폴더로
+    QDir parent(folder_);
+    if (folder_ != "/" && parent.cdUp()) {
+        auto* up = new Item(tree_);
+        up->setText(ColName, "..");
+        up->setIcon(ColName, dirIcon);
+        up->setData(0, PathRole, parent.absolutePath());
+        up->setData(0, IsDirRole, true);
+        up->setData(0, IsUpRole, true);
+        up->setToolTip(ColName, "상위 폴더로: " + parent.absolutePath());
+    }
     for (const QFileInfo& fi : list) {
         bool isDir = fi.isDir();
         auto* it = new Item(tree_);
@@ -163,15 +189,17 @@ void FileBrowser::setFilter(const QString& text) {
 void FileBrowser::applyFilter() {
     for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
         auto* it = tree_->topLevelItem(i);
-        if (!(it->flags() & Qt::ItemIsEnabled)) continue;
+        if (!(it->flags() & Qt::ItemIsEnabled) || it->data(0, IsUpRole).toBool()) continue;
         it->setHidden(!filter_.isEmpty() && !it->text(ColName).contains(filter_, Qt::CaseInsensitive));
     }
 }
 
 int FileBrowser::visibleCount() const {
     int n = 0;
-    for (int i = 0; i < tree_->topLevelItemCount(); ++i)
-        n += !tree_->topLevelItem(i)->isHidden() && (tree_->topLevelItem(i)->flags() & Qt::ItemIsEnabled);
+    for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
+        auto* it = tree_->topLevelItem(i);
+        n += !it->isHidden() && (it->flags() & Qt::ItemIsEnabled) && !it->data(0, IsUpRole).toBool();
+    }
     return n;
 }
 
@@ -199,8 +227,8 @@ void FileBrowser::applyMarks() {
     }
     for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
         auto* it = tree_->topLevelItem(i);
-        if (!(it->flags() & Qt::ItemIsEnabled)) continue;
-        QString rel = relOf(it->data(0, PathRole).toString());
+        if (!(it->flags() & Qt::ItemIsEnabled) || it->data(0, IsUpRole).toBool()) continue;
+        QString rel =relOf(it->data(0, PathRole).toString());
         bool isDir = it->data(0, IsDirRole).toBool();
         QString text;
         QColor color;

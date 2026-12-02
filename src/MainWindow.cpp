@@ -19,6 +19,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
+#include <QScreen>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSocketNotifier>
@@ -329,7 +330,10 @@ QString bubbleFor(const FsEvent& e) {
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent), watcher_([this](const std::string& rel) { return tracker_.isIgnored(rel); }) {
     setWindowTitle("부엉이 파일 지킴이");
-    resize(1320, 920);
+    // 기본 1320×920, 화면이 더 작으면 화면 안에 들어오게 줄인다 (위쪽 버튼 줄이 잘리지 않게)
+    QSize want(1320, 920);
+    if (QScreen* s = QGuiApplication::primaryScreen()) want = want.boundedTo(s->availableGeometry().size() * 0.92);
+    resize(want);
     qApp->setStyleSheet(kStyle);  // 드롭다운 · 대화상자 · 툴팁까지 같은 스타일
 
     auto* root = new QWidget;
