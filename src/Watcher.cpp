@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 
 #include "Log.h"
 
@@ -74,6 +75,41 @@ long long Watcher::countEntries(const std::string& root, long long limit) {
         if (++n > limit) return limit + 1;
     }
     return n;
+}
+
+long long Watcher::countDirs(const std::string& root, const std::function<bool(const std::string&)>& ignore,
+                             long long limit, int timeoutMs) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    const size_t cut = root.size() + (root.size() > 1 && root.back() == '/' ? 0 : 1);
+    long long dirs = 1, seen = 0;  // 맨 위 폴더도 하나
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if ((++seen & 255) == 0 && std::chrono::steady_clock::now() > deadline) return -1;
+        std::error_code sec;
+        if (!it->is_directory(sec) || it->is_symlink(sec)) continue;
+        std::string r = it->path().string().substr(std::min(cut, it->path().string().size()));
+        if (ignore && ignore(r)) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (++dirs > limit) return limit + 1;
+    }
+    return dirs;
+}
+
+long long Watcher::maxWatches() {
+    std::ifstream in("/proc/sys/fs/inotify/max_user_watches");
+    long long n = 0;
+    return (in >> n) && n > 0 ? n : 8192;
+}
+
+bool Watcher::addDir(const std::string& relDir) {
+    if (fd_ < 0 || relDir.empty()) return false;
+    size_t before = wdPath_.size();
+    bool ok = addRecursive(absOf(relDir), nullptr);
+    LOG_INFO("감시 추가 %s (폴더 %zu개 더)", relDir.c_str(), wdPath_.size() - before);
+    return ok;
 }
 
 std::string Watcher::rel(const std::string& abs) const {

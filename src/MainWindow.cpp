@@ -5,6 +5,7 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QDesktopServices>
+#include <QDialog>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -71,6 +72,8 @@ QPushButton#watch:hover { background: #4CAE6B; }
 QPushButton#watch:checked { background: #EF6F6C; }
 QPushButton#watch:checked:hover { background: #E25E5B; }
 QPushButton#watch:disabled { background: #E3EFE6; color: #8FAE98; }
+QPushButton#switchWatch { background: #8B6FD6; color: white; border: none; font-weight: 600; }
+QPushButton#switchWatch:hover { background: #7A5CC7; }
 QPushButton#segLeft, QPushButton#segMid, QPushButton#segRight { border-radius: 0; padding: 0 26px; font-weight: 600; color: #8A7A6E; }
 QPushButton#segLeft { border-top-left-radius: 10px; border-bottom-left-radius: 10px; }
 QPushButton#segMid { border-left: none; }
@@ -392,6 +395,9 @@ MainWindow::MainWindow(QWidget* parent)
     statusTimer_->setSingleShot(true);
     statusTimer_->setInterval(300);  // 이벤트가 몰려도 변경사항 계산은 한 번만
     connect(statusTimer_, &QTimer::timeout, this, &MainWindow::refreshStatus);
+    progressTimer_ = new QTimer(this);
+    progressTimer_->setInterval(150);  // 기준 잡는 진행률 표시
+    connect(progressTimer_, &QTimer::timeout, this, &MainWindow::showBaselineProgress);
 
     // 캐릭터를 누르면 그 종류만 보기
     connect(stage_, &CharacterStage::characterClicked, this, [this](int kind) {
@@ -423,6 +429,7 @@ MainWindow::MainWindow(QWidget* parent)
 }
 
 MainWindow::~MainWindow() {
+    cancelBaseline();  // 기준 잡는 스레드를 멈추고 기다린다 (끝난 창을 건드리지 않게)
     delete notifier_;
     LOG_INFO("앱 종료");
 }
@@ -472,7 +479,21 @@ QWidget* MainWindow::buildHeader() {
     watchBtn_ = new QPushButton;
     watchBtn_->setObjectName("watch");
     watchBtn_->setCheckable(true);
+    watchBtn_->setMinimumWidth(130);
     connect(watchBtn_, &QPushButton::clicked, this, &MainWindow::toggleWatch);
+    // 감시 폴더 밖을 볼 때만 나타나는 버튼: 지금 보는 폴더로 감시를 옮긴다 (감시 중지/시작 버튼은 그대로 상태를 보여 줌)
+    switchBtn_ = new QPushButton(glyph(Glyph::Play, Qt::white), "이 폴더 감시하기");
+    switchBtn_->setObjectName("switchWatch");
+    switchBtn_->setVisible(false);
+    connect(switchBtn_, &QPushButton::clicked, this, [this] {
+        const QString here = browser_->folder();
+        if (here.isEmpty()) return;
+        // 하위 폴더면 좁히기(그 안의 변경사항은 남김), 상위 · 다른 폴더면 새로 감시
+        if (insideRoot(here) && here != q(tracker_.root())) narrowWatch(here);
+        else watchFolder(here);
+        updateWatchButton();
+    });
+    h->addWidget(switchBtn_);
     h->addWidget(watchBtn_);
     return w;
 }
@@ -530,7 +551,11 @@ QWidget* MainWindow::buildSidebar() {
     rootLabel_ = new QLabel;
     rootLabel_->setObjectName("rootInfo");
     rootLabel_->setWordWrap(true);
-    rootLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    rootLabel_->setTextFormat(Qt::RichText);  // "무거운 폴더 N개는 빼고 봐요"를 눌러서 목록을 보게 링크로
+    rootLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::LinksAccessibleByMouse);
+    connect(rootLabel_, &QLabel::linkActivated, this, [this](const QString& link) {
+        if (link == "excluded") showExcluded();
+    });
     v->addWidget(rootLabel_);
     return side;
 }
@@ -637,25 +662,56 @@ void MainWindow::navigate(const QString& path) {
     }
     pathEdit_->setText(canon);
     upBtn_->setEnabled(canon != "/");
-    for (int i = 0; i < quick_->count(); ++i)  // 바로가기에서 지금 폴더 표시
-        if (QDir(quick_->item(i)->data(PathRole).toString()).canonicalPath() == canon) {
-            QSignalBlocker b(quick_);
-            quick_->setCurrentRow(i);
-        }
-    if (insideRoot(canon)) {  // 감시 폴더 안을 돌아다니는 중: 감시 · 기준은 그대로
+    {  // 바로가기에서 지금 폴더 표시 (바로가기에 없는 폴더면 표시 지움)
+        QSignalBlocker b(quick_);
+        quick_->setCurrentRow(-1);
+        for (int i = 0; i < quick_->count(); ++i)
+            if (QDir(quick_->item(i)->data(PathRole).toString()).canonicalPath() == canon) quick_->setCurrentRow(i);
+    }
+    if (insideRoot(canon)) {  // 감시 폴더 안을 돌아다니는 중: 감시 · 기준은 그대로 (하위 폴더는 이미 감시 중)
         browser_->setMarks(q(tracker_.root()), lastChanges_);
+        updateWatchButton();
         return;
     }
-    // 감시 폴더 밖: 그 폴더를 새로 감시한다. 단, "/"나 아주 큰 폴더는 통째로 감시하지 않는다
-    constexpr long long kMaxEntries = 30000;
-    if (canon == "/" || Watcher::countEntries(toStd(canon), kMaxEntries) > kMaxEntries) {
+    // 아직 아무것도 감시하지 않으면(앱을 막 켰을 때) 처음 들어간 폴더를 감시한다
+    if (!tracker_.isOpen()) {
+        watchFolder(canon);
+        updateWatchButton();
+        return;
+    }
+    // 감시 폴더 밖: 감시는 그대로 두고, 버튼을 "이 폴더 감시하기"로 바꿔 직접 고르게 한다.
+    // (위로 한 번 갔다고 지금까지 쌓인 이벤트 · 변경사항이 날아가지 않게)
+    browser_->setMarks({}, {});
+    updateWatchButton();
+    stage_->say("여긴 감시 밖이야. 보려면 '이 폴더 감시하기'");
+}
+
+bool MainWindow::watchFolder(const QString& canon) {
+    // 이 폴더를 새 감시 폴더로. 단, "/"와 감시 한도(inotify)를 넘는 폴더,
+    // 훑는 데 너무 오래 걸리는 곳(/mnt/c 같은 느린 드라이브)은 빼고.
+    // 무거운 폴더(.git, node_modules, .cache …)는 원래 빼고 세니 홈 폴더도 보통 들어온다
+    QString why;
+    long long dirs = 0, limit = Watcher::maxWatches() * 9 / 10;  // 다른 프로그램(VS Code 등) 몫도 남긴다
+    if (canon == "/") {
+        why = "/ 전체";
+    } else {
+        Tracker probe;
+        probe.prepare(toStd(canon), nullptr);
+        dirs = Watcher::countDirs(toStd(canon), [&probe](const std::string& r) { return probe.isIgnored(r); },
+                                  limit, 1500);
+        if (dirs < 0) why = "훑는 데 너무 오래 걸림";
+        else if (dirs > limit) why = QString("폴더 %1개 넘음 (감시 한도 %2개)").arg(limit).arg(Watcher::maxWatches());
+    }
+    if (!why.isEmpty()) {
         browser_->setMarks({}, {});
         stage_->say(tracker_.isOpen() ? "여긴 너무 커서, 감시는 원래 폴더 그대로 할게"
                                       : "여긴 너무 커서 감시는 안 할게. 더 안쪽으로 들어가 줘");
-        LOG_INFO("너무 큰 폴더라 감시하지 않음: %s", toStd(canon).c_str());
-        return;
+        LOG_INFO("감시하지 않음: %s (%s)", toStd(canon).c_str(), toStd(why).c_str());
+        return false;
     }
+    LOG_DEBUG("감시할 폴더 %lld개 (한도 %lld): %s", dirs, limit, toStd(canon).c_str());
     openFolder(canon);
+    return true;
 }
 
 void MainWindow::goUp() {
@@ -698,14 +754,20 @@ void MainWindow::chooseFolder() {
 // ---------------- 감시 ----------------
 
 void MainWindow::openFolder(const QString& path) {
+    cancelBaseline();
     if (watching()) stopWatch();
     std::string err;
     deletedSinceBase_.clear();
     recreated_.clear();
-    if (!tracker_.open(toStd(path), &err)) {
+    lastChanges_.clear();
+    // 폴더 · 무시 목록만 바로 정하고, 기준(지금 상태 기억)은 따로 도는 스레드에서 잡는다.
+    // 그 사이에도 감시는 바로 시작해서 실시간 이벤트는 처음부터 보인다
+    if (!tracker_.prepare(toStd(path), &err)) {
         warn(this, "폴더를 열 수 없어요", q(err));
         return;
     }
+    pendingSubs_.clear();
+    for (const QString& rel : alsoWatch_.value(q(tracker_.root()))) tracker_.includeAlso(toStd(rel));  // 전에 다시 넣은 것
     feed_.reset(tracker_.root(), [this](const std::string& rel) { return tracker_.before(rel); });
     baseTime_ = QDateTime::currentSecsSinceEpoch();
     LOG_INFO("감시 폴더: %s", tracker_.root().c_str());
@@ -716,14 +778,274 @@ void MainWindow::openFolder(const QString& path) {
         browser_->setFolder(q(tracker_.root()));
         pathEdit_->setText(browser_->folder());
     }
-    refreshStatus();
+    startBaseline(true);
     startWatch();
     if (watching()) stage_->say("여기를 지켜볼게!");
 }
 
+void MainWindow::narrowWatch(const QString& here) {
+    // 기준을 아직 잡는 중이면 옮길 기준이 없으니 그냥 새로 감시
+    if (!tracker_.hasBaseline() || jobKind_ != JobNone) {
+        watchFolder(here);
+        return;
+    }
+    const QString oldRoot = q(tracker_.root());
+    const QString sub = here.mid(oldRoot == "/" ? 1 : oldRoot.size() + 1);
+    const QString pre = sub + "/";
+    const bool was = watching();
+    if (was) {  // 조용히 멈춘다 (stopWatch의 "쉬는 중" 말풍선 없이)
+        delete notifier_;
+        notifier_ = nullptr;
+        watcher_.stop();
+    }
+    std::string err;
+    if (!tracker_.narrowTo(toStd(sub), &err)) {
+        warn(this, "폴더를 열 수 없어요", q(err));
+        if (was) startWatch();
+        return;
+    }
+    // 화면 쪽 기억도 새 감시 폴더 기준 경로로 옮긴다 (밖의 것은 버림)
+    auto strip = [&pre](const QSet<QString>& s) {
+        QSet<QString> out;
+        for (const QString& p : s)
+            if (p.startsWith(pre)) out.insert(p.mid(pre.size()));
+        return out;
+    };
+    deletedSinceBase_ = strip(deletedSinceBase_);
+    recreated_ = strip(recreated_);
+    QStringList also;
+    for (const QString& a : alsoWatch_.value(oldRoot))
+        if (a.startsWith(pre)) also << a.mid(pre.size());
+    if (!also.isEmpty()) alsoWatch_[q(tracker_.root())] = also;
+    pendingSubs_.clear();
+    feed_.reset(tracker_.root(), [this](const std::string& rel) { return tracker_.before(rel); });
+    LOG_INFO("감시 좁힘: %s → %s (기준 · 변경사항 유지)", toStd(oldRoot).c_str(), tracker_.root().c_str());
+    startWatch();
+    stage_->say("여기만 볼게! 지금까지 바뀐 건 그대로 둘게");
+}
+
+// ---------------- 기준 잡기 (따로 도는 스레드) ----------------
+
+void MainWindow::startBaseline(bool fresh) {
+    cancelBaseline();
+    pendingSubs_.clear();  // 전체를 새로 훑으니 다시 넣은 폴더도 같이 들어간다
+    auto prog = std::make_shared<Tracker::Progress>();
+    progress_ = prog;
+    jobKind_ = fresh ? JobFresh : JobReset;
+    const quint64 gen = ++jobGen_;
+    const qint64 started = QDateTime::currentSecsSinceEpoch();
+    // 스레드에는 복사본만 넘긴다 (tracker_는 화면 스레드 것)
+    std::string root = tracker_.root();
+    std::vector<std::string> ignore = tracker_.ignorePatterns();
+    size_t budget = tracker_.keepBudget();
+    baseJob_ = std::thread([this, prog, gen, started, fresh, root, ignore, budget] {
+        auto b = std::make_shared<Tracker::Baseline>(Tracker::makeBaseline(root, ignore, budget, prog.get()));
+        if (b->cancelled) return;
+        // 결과는 화면 스레드로 넘겨서 거기서 바꿔 끼운다 (창이 먼저 닫히면 소멸자가 이 스레드를 기다리고, 넘긴 일은 버려진다)
+        QMetaObject::invokeMethod(
+            this, [this, b, gen, started, fresh] { finishBaseline(std::move(*b), gen, started, fresh); },
+            Qt::QueuedConnection);
+    });
+    LOG_INFO("기준 잡기 시작: %s", root.c_str());
+    progressTimer_->start();
+    showBaselineProgress();
+}
+
+void MainWindow::cancelBaseline() {
+    if (progress_) progress_->cancel = true;
+    if (baseJob_.joinable()) baseJob_.join();
+    progress_.reset();
+    jobKind_ = JobNone;
+    if (progressTimer_) progressTimer_->stop();
+}
+
+void MainWindow::finishBaseline(Tracker::Baseline&& b, quint64 gen, qint64 started, bool fresh) {
+    if (gen != jobGen_) return;  // 그 사이 다른 폴더로 갔거나 다시 잡기를 또 눌렀음
+    if (baseJob_.joinable()) baseJob_.join();
+    progress_.reset();
+    jobKind_ = JobNone;
+    progressTimer_->stop();
+    const size_t files = b.base.size(), heavy = b.heavySkipped.size();
+    tracker_.adopt(std::move(b));
+    baseTime_ = started;
+    if (!fresh) {  // "기준 다시 잡기": 지금까지의 기억은 버린다
+        feed_.clearMemory();
+        deletedSinceBase_.clear();
+        recreated_.clear();
+        stage_->celebrate("여기서부터 다시 볼게!");
+    }
+    LOG_INFO("기준 잡음: %s (항목 %zu개, 내용 %zuKB 기억, 무거운 폴더 %zu개 뺌)", tracker_.root().c_str(), files,
+             tracker_.keptBytes() / 1024, heavy);
+    updateRootLabel();
+    refreshStatus();
+}
+
+QString MainWindow::baselineProgressText() const {
+    if (!progress_) return {};
+    size_t done = progress_->done, total = progress_->total;
+    if (done == 0) return QString("기준 잡는 중… 파일 세는 중 (%1개)").arg(total);
+    int pct = total ? int(std::min<size_t>(99, done * 100 / total)) : 0;
+    return QString("기준 잡는 중… %1%  (%2 / %3)").arg(pct).arg(done).arg(total);
+}
+
+void MainWindow::showBaselineProgress() {
+    QString t = baselineProgressText();
+    if (t.isEmpty()) return;
+    baseLabel_->setText(t);
+    updateRootLabel();  // 사이드바에도 (어느 탭에서든 보이게)
+    if (!tracker_.hasBaseline()) {  // 처음 여는 중이면 변경사항 목록 자리에도 알려 준다
+        setPlaceholder(changes_, t + "\n끝나면 그때부터 바뀐 것을 보여 줘요. 실시간 이벤트는 지금도 보여요.");
+        segChanges_->setText("변경사항");
+    }
+}
+
+// ---------------- 빼고 보는 폴더 · 다시 넣기 ----------------
+
+namespace {
+QString excludedReason(const QString& base) {
+    if (base == ".git") return "git 내부 기록";
+    if (base == "node_modules") return "설치한 JS 패키지";
+    if (base == ".cache") return "프로그램 캐시";
+    if (base == ".npm") return "npm 캐시";
+    if (base == ".vscode-server") return "VS Code 서버 (로그 · 확장)";
+    if (base == "build" || base.startsWith("cmake-build-")) return "빌드 결과";
+    if (base == "__pycache__") return "파이썬 캐시";
+    if (base == ".venv") return "파이썬 가상환경";
+    if (base == ".gradle") return "Gradle 캐시";
+    if (base == ".local") return "프로그램 데이터 (이 앱의 로그도 여기)";
+    return "무거운 폴더";
+}
+}  // namespace
+
+void MainWindow::showExcluded() {
+    if (!tracker_.isOpen()) return;
+    QDialog d(this);
+    d.setWindowTitle("빼고 보는 폴더");
+    d.resize(600, 480);
+    auto* v = new QVBoxLayout(&d);
+    v->setContentsMargins(18, 16, 18, 16);
+    v->setSpacing(12);
+    auto* intro = new QLabel(
+        "제외 기준: 파일이 많고 변경이 잦지만 직접 작업할 일은 드문 폴더 (예: .git, node_modules)\n"
+        "\"이 폴더도 감시하기\"는 앱을 켜 둔 동안만 유지돼요 · 늘 감시하려면 감시 폴더의 .trackignore에 \"!이름\"");
+    intro->setWordWrap(true);
+    v->addWidget(intro);
+
+    auto* list = new QListWidget;
+    list->setObjectName("excluded");
+    list->setSelectionMode(QAbstractItemView::NoSelection);
+    list->setFocusPolicy(Qt::NoFocus);
+    list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);  // 줄은 창 너비에 맞춘다
+    const QDir rootDir(q(tracker_.root()));
+    auto addRow = [&](const QString& rel, bool watched) {
+        auto* row = new QWidget;
+        auto* h = new QHBoxLayout(row);
+        h->setContentsMargins(10, 8, 10, 8);
+        long long n = Watcher::countEntries(toStd(rootDir.filePath(rel)), 20000);  // 얼마나 무거운지 (2만에서 멈춤)
+        QString count = n > 20000 ? QString("항목 2만 개 넘음") : QString("항목 %1개").arg(n);
+        auto* text = new QLabel(QString("<b>%1</b><br><span style=\"color:#8A7A6E;\">%2 · %3</span>")
+                                    .arg(rel.toHtmlEscaped(), excludedReason(rel.section('/', -1)), count));
+        text->setTextFormat(Qt::RichText);
+        h->addWidget(text, 1);
+        auto* btn = new QPushButton(watched ? "감시 중" : "이 폴더도 감시하기");
+        btn->setEnabled(!watched);
+        connect(btn, &QPushButton::clicked, this, [this, rel, btn] {
+            watchAlso(rel);
+            btn->setText("감시 중");
+            btn->setEnabled(false);
+        });
+        h->addWidget(btn);
+        auto* it = new QListWidgetItem(list);
+        it->setSizeHint(row->sizeHint());
+        list->setItemWidget(it, row);
+    };
+    for (const auto& rel : tracker_.heavySkipped()) addRow(q(rel), false);
+    for (const auto& rel : tracker_.alsoWatched()) addRow(q(rel), true);  // 이미 다시 넣은 것
+    if (list->count() == 0) setPlaceholder(list, "빼고 보는 폴더가 없어요");
+    v->addWidget(list, 1);
+
+    auto* bottom = new QHBoxLayout;
+    bottom->addStretch(1);
+    auto* close = new QPushButton("닫기");
+    connect(close, &QPushButton::clicked, &d, &QDialog::accept);
+    bottom->addWidget(close);
+    v->addLayout(bottom);
+    d.exec();
+}
+
+void MainWindow::watchAlso(const QString& rel) {
+    if (!tracker_.isOpen()) return;
+    const std::string r = toStd(rel);
+    tracker_.includeAlso(r);  // 이제 무시하지 않음 (감시기도 같은 판단을 쓴다)
+    QStringList& keep = alsoWatch_[q(tracker_.root())];
+    if (!keep.contains(rel)) keep << rel;
+    if (watching()) watcher_.addDir(r);  // 감시는 바로 시작
+    LOG_INFO("다시 감시: %s", r.c_str());
+    stage_->say(rel.section('/', -1) + "도 지켜볼게!");
+    // 기준: 전체를 잡는 중이면 처음부터 다시(새 무시 목록으로), 아니면 그 폴더만 잡아 끼워 넣는다
+    if (!tracker_.hasBaseline()) startBaseline(true);
+    else if (jobKind_ == JobReset) startBaseline(false);
+    else {
+        if (!pendingSubs_.contains(rel)) pendingSubs_ << rel;
+        startSubBaseline();
+    }
+    updateRootLabel();
+}
+
+void MainWindow::startSubBaseline() {
+    cancelBaseline();  // 하던 폴더가 있으면 멈추고, 쌓인 것(pendingSubs_)을 한꺼번에 다시
+    auto prog = std::make_shared<Tracker::Progress>();
+    progress_ = prog;
+    jobKind_ = JobSub;
+    const quint64 gen = ++jobGen_;
+    std::string root = tracker_.root();
+    std::vector<std::string> ignore = tracker_.ignorePatterns();
+    size_t budget = tracker_.keptBytes() >= tracker_.keepBudget() ? 0 : tracker_.keepBudget() - tracker_.keptBytes();
+    std::vector<std::string> subs;
+    for (const QString& s : pendingSubs_) subs.push_back(toStd(s));
+    baseJob_ = std::thread([this, prog, gen, root, ignore, budget, subs] {
+        auto res = std::make_shared<std::vector<std::pair<std::string, Tracker::Baseline>>>();
+        size_t left = budget;
+        for (const auto& s : subs) {
+            auto b = Tracker::makeSubBaseline(root, s, ignore, left, prog.get());
+            if (b.cancelled) return;
+            left -= std::min(left, b.kept);
+            res->emplace_back(s, std::move(b));
+        }
+        QMetaObject::invokeMethod(
+            this, [this, res, gen] { finishSubBaseline(std::move(*res), gen); }, Qt::QueuedConnection);
+    });
+    progressTimer_->start();
+    showBaselineProgress();
+}
+
+void MainWindow::finishSubBaseline(std::vector<std::pair<std::string, Tracker::Baseline>>&& res, quint64 gen) {
+    if (gen != jobGen_) return;
+    if (baseJob_.joinable()) baseJob_.join();
+    progress_.reset();
+    jobKind_ = JobNone;
+    progressTimer_->stop();
+    for (auto& [sub, b] : res) {
+        LOG_INFO("다시 넣은 폴더 기준 잡음: %s (항목 %zu개)", sub.c_str(), b.base.size());
+        tracker_.mergeSub(sub, std::move(b));
+    }
+    pendingSubs_.clear();
+    updateRootLabel();
+    refreshStatus();
+}
+
 void MainWindow::toggleWatch() {
-    if (watching()) stopWatch();
-    else startWatch();
+    // 감시 중 → "감시 중지", 쉬는 중 → "감시 시작"(원래 감시 폴더를 이어서).
+    // 다른 폴더로 감시를 옮기는 건 어디서든 따로 "이 폴더 감시하기" 버튼
+    QString here = browser_->folder();
+    if (watching()) {
+        stopWatch();
+    } else if (!tracker_.isOpen() && !here.isEmpty()) {
+        watchFolder(here);
+    } else {
+        startWatch();  // 쉬는 동안 바뀐 것도 변경사항에 반영
+    }
+    updateWatchButton();
 }
 
 void MainWindow::startWatch() {
@@ -845,6 +1167,11 @@ void MainWindow::applySearch() {
 
 void MainWindow::refreshStatus() {
     if (!tracker_.isOpen()) return;
+    if (!tracker_.hasBaseline()) {  // 아직 기준을 잡는 중: 비교할 게 없다
+        showBaselineProgress();
+        if (insideRoot(browser_->folder())) browser_->refresh();
+        return;
+    }
     QString keep = changes_->currentItem() ? changes_->currentItem()->data(PathRole).toString() : QString();
     auto list = tracker_.status();
     lastChanges_.clear();
@@ -867,7 +1194,8 @@ void MainWindow::refreshStatus() {
         else if (!changes_->currentItem()) changes_->setCurrentRow(0);
     }
     segChanges_->setText(list.empty() ? "변경사항" : QString("변경사항 (%1)").arg(list.size()));
-    baseLabel_->setText(QDateTime::fromSecsSinceEpoch(baseTime_).toString("HH:mm:ss") + " 이후");
+    baseLabel_->setText(progress_ ? baselineProgressText()  // "다시 잡기" 중이면 진행률을 계속 보여 준다
+                                  : QDateTime::fromSecsSinceEpoch(baseTime_).toString("HH:mm:ss") + " 이후");
     // 탐색기: 감시 폴더 안을 보고 있으면 목록을 다시 읽고 바뀐 파일에 표시
     if (insideRoot(browser_->folder())) {
         browser_->refresh();
@@ -879,14 +1207,9 @@ void MainWindow::refreshStatus() {
 
 void MainWindow::resetBaseline() {
     if (!tracker_.isOpen()) return;
-    tracker_.resetBaseline();
-    feed_.clearMemory();
-    deletedSinceBase_.clear();
-    recreated_.clear();
-    baseTime_ = QDateTime::currentSecsSinceEpoch();
-    LOG_INFO("기준 다시 잡음: %s", tracker_.root().c_str());
-    stage_->celebrate("여기서부터 다시 볼게!");
-    refreshStatus();
+    // 새 기준이 다 잡힐 때까지는 지금 기준으로 계속 보여 주고, 다 되면 바꿔 끼운다 (finishBaseline)
+    tracker_.loadIgnore();
+    startBaseline(false);
 }
 
 void MainWindow::showChangeDiff() {
@@ -1022,13 +1345,31 @@ void MainWindow::renderDiff(const std::string& rel, char status, const std::opti
 }
 
 void MainWindow::updateWatchButton() {
-    bool on = watching();
-    watchBtn_->setEnabled(tracker_.isOpen());
+    const QString here = browser_->folder();
+    const bool outside = tracker_.isOpen() && !here.isEmpty() && !insideRoot(here);
+    // 감시 폴더 그 자체가 아니면(위든 아래든) "이 폴더 감시하기"를 띄운다
+    const bool elsewhere = tracker_.isOpen() && !here.isEmpty() && here != q(tracker_.root());
+    const bool on = watching();
+    // 감시 중지/시작 버튼은 늘 "감시 폴더"의 상태 (밖을 보고 있어도 빨강 = 감시 중)
+    watchBtn_->setEnabled(tracker_.isOpen() || !here.isEmpty());
     watchBtn_->setChecked(on);
+    // 감시 폴더가 아닌 곳을 볼 때 "이 폴더 감시하기"를 옆에 띄운다
+    //  · 상위 · 다른 폴더(감시 밖): 감시를 그 폴더로 옮긴다 (넓히기)
+    //  · 하위 폴더(감시 안): 감시를 그 폴더로 좁힌다
+    switchBtn_->setVisible(elsewhere);
+    if (elsewhere) {
+        QString root = q(tracker_.root()), home = QDir::homePath();
+        QString shown = root.startsWith(home) ? "~" + root.mid(home.size()) : root;
+        switchBtn_->setToolTip(QString("지금 감시: %1 (%2)\n누르면 %3 기준도 새로 잡아요")
+                                   .arg(shown, on ? "감시 중" : "쉬는 중",
+                                        outside ? "감시를 지금 보는 폴더로 옮기고"
+                                                : "감시를 이 하위 폴더로 좁히고"));
+    }
     watchBtn_->setText(on ? "감시 중지" : "감시 시작");
     watchBtn_->setIcon(glyph(on ? Glyph::Stop : Glyph::Play, Qt::white));
     watchBtn_->setToolTip(on ? QString("폴더 %1개 감시 중 — 누르면 잠시 쉬어요").arg(watcher_.watchCount())
-                             : QString("감시 다시 시작"));
+                             : QString("감시 폴더를 이어서 감시 (쉬는 동안 바뀐 것도 반영)"));
+    updateRootLabel();  // 사이드바 상태 표시도 같이
 }
 
 void MainWindow::updateRootLabel() {
@@ -1039,7 +1380,29 @@ void MainWindow::updateRootLabel() {
     QString root = q(tracker_.root());
     QString home = QDir::homePath();
     QString shown = root.startsWith(home) ? "~" + root.mid(home.size()) : root;
-    rootLabel_->setText(shown + (watching() ? "" : "\n(쉬는 중)"));
-    rootLabel_->setToolTip(root + "\n안쪽 폴더로 다니면 감시는 그대로, 바깥으로 나가면 그 폴더를 새로 감시해요");
+    // 무거운 폴더(.git, node_modules, .cache …)를 뺐으면 몇 개인지 링크로 보여 준다 → 누르면 목록 창
+    const auto& heavy = tracker_.heavySkipped();
+    // 맨 위에 상태를 크게: 초록 ● 감시 중 / 회색 ● 쉬는 중. 지금 보는 곳이 감시 밖이면 그것도 알려 준다
+    QString html = watching() ? QString("<span style=\"color:#2E8A4E; font-weight:600;\">● 감시 중</span><br>")
+                              : QString("<span style=\"color:#8A7A6E; font-weight:600;\">● 쉬는 중</span><br>");
+    html += shown.toHtmlEscaped();
+    const QString here = browser_->folder();
+    if (!here.isEmpty() && !insideRoot(here))
+        html += "<br><span style=\"color:#7A5CC7;\">지금 보는 곳은 감시 밖</span>";
+    else if (!here.isEmpty() && here != root)
+        html += "<br><span style=\"color:#8A7A6E;\">지금 보는 곳은 감시 안쪽</span>";
+    if (!heavy.empty())
+        html += QString("<br><a href=\"excluded\" style=\"color:#7A5CC7;\">무거운 폴더 %1개는 빼고 봐요 ›</a>")
+                    .arg(heavy.size());
+    if (!tracker_.alsoWatched().empty())
+        html += QString("<br><span style=\"color:#8A7A6E;\">다시 넣은 폴더 %1개</span>").arg(tracker_.alsoWatched().size());
+    if (progress_) {
+        size_t done = progress_->done, total = progress_->total;
+        html += done && total ? QString("<br>기준 잡는 중 %1%").arg(std::min<size_t>(99, done * 100 / total))
+                              : QString("<br>기준 잡는 중…");
+    }
+    rootLabel_->setText(html);
+    rootLabel_->setToolTip(root + "\n안쪽 폴더로 다니면 감시는 그대로, 바깥으로 나가면 그 폴더를 새로 감시해요" +
+                           (heavy.empty() ? QString() : QString("\n\n\"무거운 폴더\"를 누르면 뺀 폴더를 보고 다시 넣을 수 있어요")));
     setWindowTitle("부엉이 파일 지킴이 — " + shown);
 }

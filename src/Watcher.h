@@ -26,6 +26,8 @@ public:
 
     bool start(const std::string& root);
     void stop();
+    // 감시 중에 폴더 하나(상대 경로)를 하위까지 더 감시한다 (빼던 폴더를 다시 넣을 때. ignore는 먼저 풀어 둘 것)
+    bool addDir(const std::string& relDir);
     int fd() const { return fd_; }
     size_t watchCount() const { return wdPath_.size(); }
     // 백업 이름으로 옮겨져 "다시 만들어질지" 기다리는 파일이 있으면 true → 2초 뒤 readEvents()를 한 번 더 불러 줄 것
@@ -37,6 +39,12 @@ public:
     // 폴더 안(하위까지)의 항목 수를 센다. limit을 넘으면 거기서 멈추고 limit+1을 돌려준다
     // (탐색기로 "/"나 아주 큰 폴더에 들어갔을 때 통째로 감시하지 않으려고 미리 재 본다)
     static long long countEntries(const std::string& root, long long limit);
+    // 감시하게 될 폴더 수 (ignore로 빼는 폴더는 안 셈). limit을 넘으면 limit+1,
+    // 훑는 데 timeoutMs보다 오래 걸리면(/mnt/c 같은 느린 드라이브) -1
+    static long long countDirs(const std::string& root, const std::function<bool(const std::string&)>& ignore,
+                               long long limit, int timeoutMs);
+    // 이 계정이 걸 수 있는 inotify 감시 개수 한도 (/proc/sys/fs/inotify/max_user_watches, 못 읽으면 8192)
+    static long long maxWatches();
 
 private:
     bool addRecursive(const std::string& absDir, std::vector<FsEvent>* found);

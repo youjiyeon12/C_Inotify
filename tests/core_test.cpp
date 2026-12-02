@@ -2,6 +2,7 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,7 @@
 #include <fstream>
 
 #include <random>
+#include <thread>
 
 #include "HardwareMonitor.h"
 #include "LiveFeed.h"
@@ -434,6 +436,102 @@ int main() {
     CHECK(Watcher::countEntries((dir / "cnt").string(), 100) == 3);  // a, a/b, a/b/f.txt
     CHECK(Watcher::countEntries((dir / "cnt").string(), 1) == 2);    // 한도를 넘으면 거기서 멈춤
     fs::remove_all(dir / "cnt");
+    r.resetBaseline();
+
+    // ---- 큰 폴더: 무거운 폴더 빼기 · 따로 도는 기준 잡기 · 감시할 폴더 세기 ----
+    {
+        fs::path hv = dir / "hv";
+        put(hv / "src/main.c", "int main(){}\n");
+        put(hv / ".git/objects/ab", "blob");
+        put(hv / "node_modules/pkg/index.js", "x");
+        put(hv / "app/build/out.o", "obj");
+        put(hv / "pic.png", "not really png");
+        Tracker t;
+        CHECK(t.prepare(hv.string(), &err));
+        CHECK(t.isOpen() && !t.hasBaseline());
+        CHECK(t.status().empty());  // 기준 없으면 비교 안 함
+        CHECK(t.isIgnored(".git/objects/ab") && t.isIgnored("node_modules/pkg") && t.isIgnored("app/build/out.o"));
+        CHECK(!t.isIgnored("src/main.c"));
+
+        // 다른 스레드에서 만들고 넘겨받기 (진행률도 끝까지 간다)
+        Tracker::Progress p;
+        std::thread job([&] {
+            auto b = Tracker::makeBaseline(t.root(), t.ignorePatterns(), t.keepBudget(), &p);
+            t.adopt(std::move(b));
+        });
+        job.join();
+        CHECK(t.hasBaseline());
+        CHECK(p.total > 0 && p.done == p.total);
+        CHECK(t.status().empty());
+        CHECK(t.before("src/main.c").value_or("") == "int main(){}\n");
+        auto heavy = t.heavySkipped();
+        auto hasHeavy = [&](const std::string& s) { return std::find(heavy.begin(), heavy.end(), s) != heavy.end(); };
+        CHECK(hasHeavy(".git") && hasHeavy("node_modules") && hasHeavy("app/build"));
+
+        // 무거운 폴더 안에서 바뀐 것은 변경사항에 안 나온다
+        put(hv / ".git/objects/cd", "blob2");
+        put(hv / "node_modules/pkg/index.js", "changed");
+        CHECK(t.status().empty());
+
+        // 뻔한 바이너리(.png)는 읽지 않고 크기·시각만: 방금 쓴 파일이어도 그대로면 안 바뀐 것, 고치면 고쳐짐
+        CHECK(!t.before("pic.png") && t.whyNoBefore("pic.png") == NoBefore::Binary);
+        CHECK(t.status().empty());
+        put(hv / "pic.png", "now a longer fake png");
+        CHECK(has(t.status(), 'M', "pic.png"));
+
+        // 취소한 기준과 다른 폴더의 기준은 받지 않는다
+        Tracker::Progress stop;
+        stop.cancel = true;
+        auto cancelled = Tracker::makeBaseline(t.root(), t.ignorePatterns(), t.keepBudget(), &stop);
+        CHECK(cancelled.cancelled);
+        t.adopt(std::move(cancelled));
+        CHECK(t.hasBaseline() && has(t.status(), 'M', "pic.png"));  // 예전 기준 그대로
+        t.adopt(Tracker::makeBaseline(dir.string(), t.ignorePatterns(), t.keepBudget()));
+        CHECK(has(t.status(), 'M', "pic.png"));
+
+        // .trackignore의 "!이름"으로 기본으로 빼던 폴더를 다시 감시
+        put(hv / ".trackignore", "!node_modules\n");
+        t.loadIgnore();
+        CHECK(!t.isIgnored("node_modules/pkg/index.js") && t.isIgnored(".git/objects/ab"));
+        t.resetBaseline();
+        CHECK(t.before("node_modules/pkg/index.js").value_or("") == "changed");
+
+        // 감시할 폴더 수: 빼는 폴더는 안 센다 (hv, src, app, node_modules, node_modules/pkg)
+        auto ign = [&t](const std::string& rel) { return t.isIgnored(rel); };
+        CHECK(Watcher::countDirs(hv.string(), ign, 100, 5000) == 5);
+        CHECK(Watcher::countDirs(hv.string(), ign, 2, 5000) == 3);  // 한도를 넘으면 거기서 멈춤
+        CHECK(Watcher::countDirs(hv.string(), {}, 100, 5000) > 5);  // 안 빼면 더 많다
+        CHECK(Watcher::maxWatches() > 0);
+
+        // 화면의 "이 폴더도 감시하기": .git 하나만 다시 넣고, 그 아래만 기준을 잡아 끼워 넣는다
+        t.resetBaseline();
+        put(hv / "src/main.c", "int main(){return 1;}\n");  // 다시 넣기 전부터 있던 변경은 그대로 남아야 한다
+        t.includeAlso(".git");
+        CHECK(!t.isIgnored(".git") && !t.isIgnored(".git/objects/ab"));
+        CHECK(t.isIgnored("app/build/out.o"));  // 다른 빼던 폴더는 그대로
+        CHECK(t.alsoWatched().size() == 1);
+        t.mergeSub(".git", Tracker::makeSubBaseline(t.root(), ".git", t.ignorePatterns(), t.keepBudget()));
+        auto s2 = t.status();
+        CHECK(s2.size() == 1 && has(s2, 'M', "src/main.c"));  // .git 안 파일이 "새로 생김"으로 나오지 않는다
+        CHECK(t.before(".git/objects/ab").value_or("") == "blob");
+        auto h2 = t.heavySkipped();
+        CHECK(std::find(h2.begin(), h2.end(), ".git") == h2.end());
+        put(hv / ".git/objects/ab", "blob changed");
+        CHECK(has(t.status(), 'M', ".git/objects/ab"));
+        t.loadIgnore();  // .trackignore를 다시 읽어도 다시 넣은 건 유지
+        CHECK(!t.isIgnored(".git/objects/ab"));
+
+        // 하위 폴더로 좁히기: 그 안의 기준 · 변경사항은 남고, 밖의 것은 빠진다
+        put(hv / "src/util.c", "u\n");  // 새로 생김 (src 안)
+        put(hv / "top.txt", "t\n");     // 새로 생김 (src 밖 → 좁히면 안 보여야 함)
+        CHECK(t.narrowTo("src", &err));
+        CHECK(t.root() == fs::canonical(hv / "src").string());
+        auto s3 = t.status();
+        CHECK(s3.size() == 2 && has(s3, 'M', "main.c") && has(s3, 'A', "util.c"));
+        CHECK(t.before("main.c").value_or("") == "int main(){}\n");  // 좁히기 전 기준 그대로
+        CHECK(!t.narrowTo("없는폴더", &err));
+        fs::remove_all(hv);
+    }
     r.resetBaseline();
 
     testOffice(dir);
