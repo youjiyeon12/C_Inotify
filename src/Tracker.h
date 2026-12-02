@@ -37,16 +37,21 @@ public:
     // 기준 때 내용. 폴더이거나 기준에 없거나 안 담아 둔 파일이면 nullopt (이유는 whyNoBefore)
     std::optional<std::string> before(const std::string& rel) const;
     NoBefore whyNoBefore(const std::string& rel) const;
-    // 지금 내용. 폴더이거나 없거나 kMaxKeep보다 큰 파일이면 nullopt
+    // 지금 내용 (오피스 문서는 뽑은 글자). 폴더이거나 없거나 kMaxKeep보다 큰 파일이면 nullopt
     std::optional<std::string> working(const std::string& rel) const;
     size_t keptBytes() const { return keptBytes_; }
     void setKeepBudget(size_t bytes) { keepBudget_ = bytes; }  // 다음 resetBaseline부터 적용 (테스트용)
 
     static std::vector<FileChange> changes(const Snapshot& from, const Snapshot& to);
+    // 줄 비교 (Myers 알고리즘: 바뀐 곳이 적으면 큰 파일도 빠르다)
     static std::vector<DiffLine> diffLines(const std::string& a, const std::string& b);
+    // 한 줄 안에서 글자 비교 (UTF-8 글자 단위). 같은 op가 이어지면 한 조각으로 묶는다
+    static std::vector<DiffLine> diffChars(const std::string& a, const std::string& b);
     static bool isBinary(const std::string& data);
     static std::string hashOf(const std::string& data);
-    static constexpr size_t kMaxKeep = 1024 * 1024;              // 이보다 큰 파일은 내용 비교 생략
+    // 비교에 쓸 글자: 오피스 문서는 안의 글자를 뽑고, 그 밖의 파일은 그대로. 바이너리 · 읽기 실패면 nullopt
+    static std::optional<std::string> comparableText(const std::string& name, std::string data);
+    static constexpr size_t kMaxKeep = 16 * 1024 * 1024;         // 이보다 큰 파일은 내용 비교 생략
     static constexpr size_t kKeepBudget = 64 * 1024 * 1024;      // 기준 내용을 담아 두는 전체 한도
     static constexpr uintmax_t kHashLimit = 16 * 1024 * 1024;    // 이보다 큰 파일은 읽지 않고 크기·시각으로 비교
 
@@ -63,7 +68,7 @@ private:
     std::filesystem::path root_;
     std::vector<std::string> ignore_;
     Snapshot base_;
-    std::map<std::string, std::string> baseData_;  // 기준 때 파일 내용 (텍스트 · kMaxKeep 이하 · 한도 안에서만)
+    std::map<std::string, std::string> baseData_;  // 기준 때 파일 내용 (텍스트 · kMaxKeep 이하 · 한도 안에서만. 오피스는 뽑은 글자)
     std::map<std::string, NoBefore> baseSkipped_;  // 기준에 있지만 내용을 안 담아 둔 파일과 그 이유
     size_t keptBytes_ = 0;
     size_t keepBudget_ = kKeepBudget;

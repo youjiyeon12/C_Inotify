@@ -8,6 +8,12 @@
 #include <filesystem>
 #include <fstream>
 
+#include <random>
+
+#include "HardwareMonitor.h"
+#include "LiveFeed.h"
+#include "Log.h"
+#include "OfficeText.h"
 #include "Tracker.h"
 #include "Watcher.h"
 
@@ -50,7 +56,277 @@ static bool hasEv(const std::vector<FsEvent>& v, EventKind k, const std::string&
     return false;
 }
 
+// ---- 테스트용 ZIP 만들기 (압축 없이 저장만: 오피스 문서 흉내) ----
+static uint32_t crc32(const std::string& s) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (unsigned char b : s) {
+        c ^= b;
+        for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+    }
+    return ~c;
+}
+
+static std::string makeZip(const std::vector<std::pair<std::string, std::string>>& files) {
+    std::string out, central;
+    auto le = [](std::string& s, uint32_t v, int bytes) {
+        for (int i = 0; i < bytes; ++i) s += char((v >> (8 * i)) & 0xFF);
+    };
+    for (auto& [name, data] : files) {
+        uint32_t offset = uint32_t(out.size()), crc = crc32(data), size = uint32_t(data.size());
+        le(out, 0x04034b50, 4), le(out, 20, 2), le(out, 0, 2), le(out, 0, 2), le(out, 0, 4);
+        le(out, crc, 4), le(out, size, 4), le(out, size, 4), le(out, uint32_t(name.size()), 2), le(out, 0, 2);
+        out += name + data;
+        le(central, 0x02014b50, 4), le(central, 20, 2), le(central, 20, 2), le(central, 0, 2), le(central, 0, 2);
+        le(central, 0, 4), le(central, crc, 4), le(central, size, 4), le(central, size, 4);
+        le(central, uint32_t(name.size()), 2), le(central, 0, 2), le(central, 0, 2), le(central, 0, 2);
+        le(central, 0, 2), le(central, 0, 4), le(central, offset, 4);
+        central += name;
+    }
+    uint32_t cdOffset = uint32_t(out.size());
+    out += central;
+    le(out, 0x06054b50, 4), le(out, 0, 2), le(out, 0, 2), le(out, uint32_t(files.size()), 2);
+    le(out, uint32_t(files.size()), 2), le(out, uint32_t(central.size()), 4), le(out, cdOffset, 4), le(out, 0, 2);
+    return out;
+}
+
+static std::string slideXml(const std::vector<std::string>& paras) {
+    std::string x = "<?xml version=\"1.0\"?><p:sld><p:cSld><p:spTree><p:sp><p:txBody>";
+    for (auto& p : paras) x += "<a:p><a:r><a:rPr lang=\"ko\"/><a:t>" + p + "</a:t></a:r></a:p>";
+    return x + "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>";
+}
+
+static std::string docXml(const std::vector<std::string>& paras) {
+    std::string x = "<w:document><w:body>";
+    for (auto& p : paras) x += "<w:p><w:r><w:t xml:space=\"preserve\">" + p + "</w:t></w:r></w:p>";
+    return x + "<w:p/></w:body></w:document>";
+}
+
+// 줄 비교 결과로 양쪽 원문을 다시 만들 수 있는지 (빠뜨리거나 더한 줄이 없는지)
+static bool rebuilds(const std::vector<DiffLine>& d, const std::vector<std::string>& a, const std::vector<std::string>& b) {
+    std::vector<std::string> ra, rb;
+    for (auto& l : d) {
+        if (l.op != '+') ra.push_back(l.text);
+        if (l.op != '-') rb.push_back(l.text);
+    }
+    return ra == a && rb == b;
+}
+
+static std::string joinLines(const std::vector<std::string>& v) {
+    std::string s;
+    for (auto& l : v) s += l + "\n";
+    return s;
+}
+
+static size_t lcsLen(const std::vector<std::string>& a, const std::vector<std::string>& b) {
+    std::vector<std::vector<size_t>> L(a.size() + 1, std::vector<size_t>(b.size() + 1, 0));
+    for (size_t i = a.size(); i-- > 0;)
+        for (size_t j = b.size(); j-- > 0;)
+            L[i][j] = a[i] == b[j] ? L[i + 1][j + 1] + 1 : std::max(L[i + 1][j], L[i][j + 1]);
+    return L[0][0];
+}
+
+static const FeedItem* findItem(const std::vector<FeedItem>& v, const std::string& path) {
+    for (auto& i : v)
+        if (i.ev.path == path) return &i;
+    return nullptr;
+}
+
+static bool contains(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }
+
+static void testDiff() {
+    // 무작위로 고친 두 글을 비교: 원문이 그대로 다시 만들어지고, 같은 줄 수가 가장 길어야(최소 변경) 한다
+    std::mt19937 rng(7);
+    for (int round = 0; round < 300; ++round) {
+        std::vector<std::string> a, b;
+        int n = int(rng() % 30);
+        for (int i = 0; i < n; ++i) a.push_back(std::string(1, char('a' + rng() % 5)));
+        b = a;
+        int edits = int(rng() % 8);
+        for (int e = 0; e < edits; ++e) {
+            int op = int(rng() % 3);
+            if (op == 0 || b.empty()) b.insert(b.begin() + (b.empty() ? 0 : rng() % (b.size() + 1)), std::string(1, char('a' + rng() % 5)));
+            else if (op == 1) b.erase(b.begin() + rng() % b.size());
+            else b[rng() % b.size()] = std::string(1, char('a' + rng() % 5));
+        }
+        auto d = Tracker::diffLines(joinLines(a), joinLines(b));
+        CHECK(rebuilds(d, a, b));
+        size_t same = 0;
+        for (auto& l : d) same += l.op == ' ';
+        CHECK(same == lcsLen(a, b));
+    }
+    // 큰 파일에서 한 줄만 바뀌어도 바로 끝나고, 바뀐 줄만 -/+ 로 나온다
+    std::vector<std::string> big;
+    for (int i = 0; i < 200000; ++i) big.push_back("line " + std::to_string(i));
+    auto big2 = big;
+    big2[123456] = "changed";
+    auto t0 = std::chrono::steady_clock::now();
+    auto d = Tracker::diffLines(joinLines(big), joinLines(big2));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+    size_t changed = 0;
+    for (auto& l : d) changed += l.op != ' ';
+    CHECK(changed == 2);
+    CHECK(rebuilds(d, big, big2));
+
+    // 글자 단위: 한글이 깨지지 않고 바뀐 글자만
+    auto c = Tracker::diffChars("안녕하세요", "안녕히가세요");
+    std::string del, add, a, b;
+    for (auto& s : c) {
+        if (s.op == '-') del += s.text;
+        if (s.op == '+') add += s.text;
+        if (s.op != '+') a += s.text;
+        if (s.op != '-') b += s.text;
+    }
+    CHECK(del == "하" && add == "히가");
+    CHECK(a == "안녕하세요" && b == "안녕히가세요");
+
+    std::string sum = LiveFeed::summarize("제목\n안녕하세요\n끝\n", "제목\n안녕히가세요\n끝\n새 줄\n");
+    CHECK(contains(sum, "-하") && contains(sum, "+히가") && contains(sum, "+새 줄"));
+    CHECK(!contains(sum, "제목"));  // 안 바뀐 줄은 요약에 안 나온다
+    CHECK(LiveFeed::summarize(std::string(500, 'x'), std::string(500, 'y'), 40).size() <= 40 + 3);
+
+    CHECK(LiveFeed::readableSize(512) == "512B");
+    CHECK(LiveFeed::readableSize(1536) == "1.5KB");
+    CHECK(LiveFeed::readableSize(5ull * 1024 * 1024) == "5.0MB");
+}
+
+static void testOffice(const fs::path& dir) {
+    // pptx: 슬라이드 번호 순서대로, 문단마다 한 줄, 첫 줄은 장 수. slideLayout 같은 건 슬라이드가 아니다
+    put(dir / "deck.pptx", makeZip({{"ppt/slides/slide2.xml", slideXml({"둘째 장", "A &amp; B"})},
+                                    {"ppt/slides/slide1.xml", slideXml({"제목", "&#44608;치"})},
+                                    {"ppt/slideLayouts/slideLayout1.xml", slideXml({"레이아웃"})}}));
+    auto t = office::textOfFile((dir / "deck.pptx").string());
+    CHECK(t && *t == "슬라이드 2장\n[1장] 제목\n[1장] 김치\n[2장] 둘째 장\n[2장] A & B\n");
+    CHECK(t && office::slideCount(*t) == 2);
+
+    // docx: 한 문단 안에서 여러 조각(run)으로 나뉜 글자도 한 줄로
+    put(dir / "memo.docx",
+        makeZip({{"word/document.xml", "<w:document><w:body><w:p><w:r><w:t>안녕</w:t></w:r><w:r><w:t "
+                                       "xml:space=\"preserve\">하세요</w:t></w:r></w:p>" +
+                                           docXml({"둘째 문단"}).substr(20)}}));
+    t = office::textOfFile((dir / "memo.docx").string());
+    CHECK(t && *t == "안녕하세요\n둘째 문단\n");
+
+    put(dir / "broken.docx", "not a zip");  // 저장 도중 · 깨진 파일은 nullopt
+    CHECK(!office::textOfFile((dir / "broken.docx").string()));
+    CHECK(office::kindOf("A.PPTX") == office::Kind::Pptx);
+    CHECK(!office::isOffice("a.txt"));
+
+    // 변경사항 탭: 오피스 문서도 글자로 비교한다
+    Tracker r;
+    std::string err;
+    CHECK(r.open(dir.string(), &err));
+    CHECK(r.before("memo.docx").value_or("") == "안녕하세요\n둘째 문단\n");
+    put(dir / "memo.docx", makeZip({{"word/document.xml", docXml({"안녕히가세요", "둘째 문단", "셋째"})}}));
+    CHECK(has(r.status(), 'M', "memo.docx"));
+    auto d = Tracker::diffLines(r.before("memo.docx").value_or(""), r.working("memo.docx").value_or(""));
+    CHECK(d.size() == 4);
+    CHECK(r.whyNoBefore("broken.docx") == NoBefore::Binary);
+
+    // 실시간 설명: 슬라이드 장 수 변화 + 바뀐 글자
+    FileFacts before = LiveFeed::readFacts((dir / "deck.pptx").string());
+    put(dir / "deck.pptx", makeZip({{"ppt/slides/slide1.xml", slideXml({"제목 바꿈", "김치"})},
+                                    {"ppt/slides/slide2.xml", slideXml({"둘째 장", "A & B"})},
+                                    {"ppt/slides/slide3.xml", slideXml({"새 장"})}}));
+    std::string desc = LiveFeed::describe(EventKind::Modified, &before,
+                                          LiveFeed::readFacts((dir / "deck.pptx").string()), "deck.pptx");
+    CHECK(contains(desc, "슬라이드 +1장"));
+    CHECK(contains(desc, "텍스트:") && contains(desc, "+ 바꿈") && contains(desc, "+[3장] 새 장"));
+    CHECK(!contains(desc, "KB"));  // 압축 크기는 의미가 없어서 안 보인다
+    for (const char* f : {"deck.pptx", "memo.docx", "broken.docx"}) fs::remove(dir / f);
+}
+
+static void testLiveFeed(const fs::path& dir) {
+    LiveFeed feed;
+    feed.reset(dir.string(), [](const std::string& rel) -> std::optional<std::string> {
+        if (rel == "base.txt") return std::string("one\n");
+        return std::nullopt;
+    });
+    // 같은 묶음의 생성 + 수정 → "생성" 한 줄 (같은 번호로 합쳐짐)
+    put(dir / "f.txt", "hello\nworld\n");
+    auto items = feed.add({{EventKind::Created, "f.txt", "", false}, {EventKind::Modified, "f.txt", "", false}}, 1000);
+    CHECK(items.size() == 2 && !items[0].merged && items[1].merged && items[0].id == items[1].id);
+    CHECK(items[1].ev.kind == EventKind::Created);
+    CHECK(contains(items[1].detail, "12B") && contains(items[1].detail, "2줄"));
+
+    // 시간이 지나 다시 고치면 새 줄 + 직전 모습과 비교한 설명
+    put(dir / "f.txt", "hello\nthere\nworld\n");
+    items = feed.add({{EventKind::Modified, "f.txt", "", false}}, 2000);
+    CHECK(items.size() == 1 && !items[0].merged && items[0].ev.kind == EventKind::Modified);
+    CHECK(contains(items[0].detail, "12B → 18B") && contains(items[0].detail, "+1줄") &&
+          contains(items[0].detail, "+there") && contains(items[0].detail, "저장"));
+
+    // 지웠다가 바로 다시 만들면 "수정" 한 줄
+    put(dir / "f.txt", "new\n");
+    items = feed.add({{EventKind::Deleted, "f.txt", "", false}, {EventKind::Created, "f.txt", "", false}}, 5000);
+    CHECK(items.size() == 2 && items[1].merged && items[1].ev.kind == EventKind::Modified);
+
+    // 처음 보는 파일은 기준 내용과 비교
+    put(dir / "base.txt", "one\ntwo\n");
+    items = feed.add({{EventKind::Modified, "base.txt", "", false}}, 9000);
+    CHECK(contains(items[0].detail, "+two"));
+
+    // 이동: 다른 경로라 합치지 않고, 원래 경로가 붙어 있다
+    fs::rename(dir / "f.txt", dir / "g.txt");
+    items = feed.add({{EventKind::Moved, "g.txt", "f.txt", false}, {EventKind::Modified, "g.txt", "", false}}, 12000);
+    CHECK(items.size() == 2 && items[1].merged && items[1].ev.kind == EventKind::Moved && items[1].ev.fromPath == "f.txt");
+
+    // 삭제는 사라지기 전 크기를 알려 준다
+    fs::remove(dir / "g.txt");
+    items = feed.add({{EventKind::Deleted, "g.txt", "", false}}, 15000);
+    CHECK(contains(items[0].detail, "지우기 전 4B"));
+
+    // 다른 파일끼리는 합치지 않는다
+    items = feed.add({{EventKind::Created, "x", "", true}, {EventKind::Created, "y", "", true}}, 20000);
+    CHECK(items.size() == 2 && !items[1].merged && items[0].id != items[1].id);
+    fs::remove(dir / "base.txt");
+}
+
+static void testHardware() {
+    auto a = HardwareMonitor::parseCpu("cpu  100 0 100 700 100 0 0 0 0 0\ncpu0 1 2 3 4\n");
+    auto b = HardwareMonitor::parseCpu("cpu  200 0 200 800 100 0 0 0 0 0\n");
+    CHECK(a && b && a->total == 1000 && a->idle == 800);
+    CHECK(std::abs(HardwareMonitor::cpuUsage(*a, *b) - 66.6667) < 0.01);  // 300 중 200이 바빴음
+    CHECK(HardwareMonitor::cpuUsage(*b, *a) == 0);
+    CHECK(!HardwareMonitor::parseCpu("intr 1 2 3"));
+
+    auto m = HardwareMonitor::parseMem("MemTotal:  8192000 kB\nMemFree: 100 kB\nMemAvailable: 2048000 kB\n");
+    CHECK(m && m->totalMb == 8000 && m->availableMb == 2000 && m->usedMb() == 6000 && m->percent() == 75);
+    auto old = HardwareMonitor::parseMem("MemTotal: 4096 kB\nMemFree: 1024 kB\nBuffers: 0 kB\nCached: 1024 kB\n");
+    CHECK(old && old->availableMb == 2);
+    CHECK(!HardwareMonitor::parseMem("nothing"));
+
+    // 진짜 스레드로 재 보기: 시작 → 값이 들어옴 → 멈추면 바로 끝남
+    HardwareMonitor hw;
+    CHECK(hw.start(100));
+    usleep(600 * 1000);
+    auto s = hw.snapshot();
+    CHECK(s.valid && s.mem.totalMb > 0 && !s.cpuHistory.empty() && s.cpuPercent >= 0 && s.cpuPercent <= 100);
+    CHECK(s.cpuHistory.size() <= HardwareMonitor::kHistory);
+    auto t0 = std::chrono::steady_clock::now();
+    hw.stop();
+    CHECK(!hw.running());
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
+}
+
+static void testLog(const fs::path& dir) {
+    auto path = (dir / "test.log").string();
+    CHECK(Log::instance().open(path));
+    LOG_INFO("안녕 %d", 42);
+    LOG_DEBUG("디버그는 꺼져 있으면 안 남음");
+    Log::instance().setDebug(true);
+    LOG_DEBUG("이제 남음");
+    Log::instance().setDebug(false);
+    Log::instance().close();
+    std::ifstream in(path);
+    std::string all((std::istreambuf_iterator<char>(in)), {});
+    CHECK(contains(all, "[INFO ]") && contains(all, "안녕 42") && contains(all, "core_test.cpp"));
+    CHECK(!contains(all, "꺼져 있으면") && contains(all, "[DEBUG]") && contains(all, "이제 남음"));
+    fs::remove(path);
+}
+
 int main() {
+    testDiff();
+    testHardware();
     char tmpl[] = "/tmp/tracker_test_XXXXXX";
     fs::path dir = mkdtemp(tmpl);
     std::string err;
@@ -152,6 +428,19 @@ int main() {
 
     CHECK(Tracker::isBinary(std::string("a\0b", 3)));
     CHECK(!Tracker::isBinary("text"));
+
+    fs::create_directories(dir / "cnt/a/b");
+    put(dir / "cnt/a/b/f.txt", "x");
+    CHECK(Watcher::countEntries((dir / "cnt").string(), 100) == 3);  // a, a/b, a/b/f.txt
+    CHECK(Watcher::countEntries((dir / "cnt").string(), 1) == 2);    // 한도를 넘으면 거기서 멈춤
+    fs::remove_all(dir / "cnt");
+    r.resetBaseline();
+
+    testOffice(dir);
+    testLiveFeed(dir);
+    testLog(dir);
+    r.loadIgnore();
+    CHECK(r.isIgnored("~$보고서.docx") && r.isIgnored("lu123.tmp") && r.isIgnored(".~lock.보고서.docx#"));
 
     // ---- inotify 감시 ----
     Watcher w([&](const std::string& p) { return r.isIgnored(p); });
@@ -267,6 +556,37 @@ int main() {
     ev = drain(w);
     CHECK(hasEv(ev, EventKind::Modified, "box2/item.txt"));
     CHECK(!hasEv(ev, EventKind::Moved, "box2/item.txt", "box2/sedTMP2"));
+
+    // LibreOffice식 저장: 임시 파일(무시 대상)에 다 쓰고 진짜 이름으로 바꿔치기 → "수정" 한 줄
+    put(dir / "report.txt", "v1");
+    drain(w);
+    put(dir / "lu123.tmp", "v2");
+    fs::rename(dir / "lu123.tmp", dir / "report.txt");
+    ev = drain(w);
+    CHECK(hasEv(ev, EventKind::Modified, "report.txt"));
+    CHECK(!hasEv(ev, EventKind::Created, "report.txt"));
+    CHECK(!hasEv(ev, EventKind::Created, "lu123.tmp"));
+    // 처음 저장하는 문서는 생성 + 수정
+    put(dir / "lu456.tmp", "x");
+    fs::rename(dir / "lu456.tmp", dir / "new.docx");
+    ev = drain(w);
+    CHECK(hasEv(ev, EventKind::Created, "new.docx") && hasEv(ev, EventKind::Modified, "new.docx"));
+    // MS Word식: 원본을 임시 이름으로 옮겨 두고, 새로 쓴 임시 파일을 원래 이름으로 → "수정" (나중에 삭제로 바뀌지 않음)
+    put(dir / "word.docx", "1");
+    drain(w);
+    fs::rename(dir / "word.docx", dir / "~WRL0001.tmp");
+    put(dir / "~WRD0002.tmp", "2");
+    fs::rename(dir / "~WRD0002.tmp", dir / "word.docx");
+    fs::remove(dir / "~WRL0001.tmp");
+    ev = drain(w);
+    CHECK(hasEv(ev, EventKind::Modified, "word.docx"));
+    CHECK(!hasEv(ev, EventKind::Deleted, "word.docx") && !hasEv(ev, EventKind::Created, "word.docx"));
+    CHECK(!w.hasPending());
+    // 오피스 잠금 파일은 무시
+    put(dir / "~$word.docx", "lock");
+    put(dir / ".~lock.word.docx#", "lock");
+    ev = drain(w);
+    CHECK(!hasEv(ev, EventKind::Created, "~$word.docx") && !hasEv(ev, EventKind::Created, ".~lock.word.docx#"));
 
     fs::remove(dir / "c.txt");
     CHECK(hasEv(drain(w), EventKind::Deleted, "c.txt"));

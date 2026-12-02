@@ -4,9 +4,15 @@ project(inotify_tracker LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 핵심 기능 (inotify 감시 + 변경사항 추적): Qt 없이도 빌드된다
-add_library(tracker_core STATIC src/Watcher.cpp src/Tracker.cpp)
+# 핵심 기능 (inotify 감시 + 변경사항 추적 + 오피스 글자 + 하드웨어 측정 + 로그): Qt 없이도 빌드된다
+find_package(Threads REQUIRED)
+add_library(tracker_core STATIC
+  src/Watcher.cpp src/Tracker.cpp src/LiveFeed.cpp src/OfficeText.cpp src/HardwareMonitor.cpp src/Log.cpp)
 target_include_directories(tracker_core PUBLIC src)
+# miniz (ZIP 풀기, 퍼블릭 도메인 / MIT): 오피스 문서 안의 XML을 꺼내는 데만 쓴다
+target_include_directories(tracker_core PRIVATE third_party/miniz)
+target_link_libraries(tracker_core PUBLIC Threads::Threads)
+set_source_files_properties(src/OfficeText.cpp PROPERTIES COMPILE_OPTIONS "-w")  # miniz 경고는 우리 코드가 아님
 
 add_executable(core_test tests/core_test.cpp)
 target_link_libraries(core_test PRIVATE tracker_core)
@@ -18,7 +24,8 @@ find_package(QT NAMES Qt6 Qt5 COMPONENTS Widgets)
 if(QT_FOUND)
   set(CMAKE_AUTOMOC ON)
   find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets)
-  add_executable(inotify_tracker src/main.cpp src/MainWindow.cpp src/CharacterStage.cpp)
+  add_executable(inotify_tracker src/main.cpp src/MainWindow.cpp src/CharacterStage.cpp
+                                 src/FileBrowser.cpp src/HardwarePanel.cpp)
   target_link_libraries(inotify_tracker PRIVATE tracker_core Qt${QT_VERSION_MAJOR}::Widgets)
 else()
   message(WARNING "Qt를 못 찾아서 GUI는 빼고 core_test만 빌드합니다 (sudo apt install qt6-base-dev)")

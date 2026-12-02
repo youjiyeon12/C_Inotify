@@ -9,6 +9,8 @@
 #include <cstring>
 #include <filesystem>
 
+#include "Log.h"
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -39,13 +41,19 @@ bool Watcher::start(const std::string& root) {
         std::string e = err_;
         stop();
         err_ = e;
+        LOG_ERROR("감시 시작 실패 %s: %s", root.c_str(), e.c_str());
         return false;
     }
+    LOG_INFO("감시 시작 %s (폴더 %zu개)", root_.c_str(), wdPath_.size());
+    if (!err_.empty()) LOG_WARN("%s", err_.c_str());
     return true;
 }
 
 void Watcher::stop() {
-    if (fd_ >= 0) close(fd_);  // 닫으면 커널이 watch를 전부 정리한다
+    if (fd_ >= 0) {
+        LOG_INFO("감시 중지 %s", root_.c_str());
+        close(fd_);  // 닫으면 커널이 watch를 전부 정리한다
+    }
     fd_ = -1;
     wdPath_.clear();
     files_.clear();
@@ -56,6 +64,16 @@ std::string Watcher::takeError() {
     std::string e;
     e.swap(err_);
     return e;
+}
+
+long long Watcher::countEntries(const std::string& root, long long limit) {
+    long long n = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (++n > limit) return limit + 1;
+    }
+    return n;
 }
 
 std::string Watcher::rel(const std::string& abs) const {
@@ -151,6 +169,8 @@ std::vector<FsEvent> Watcher::readEvents() {
     }
     // MOVED_FROM은 짝(MOVED_TO)이 올 때까지 cookie로 붙잡아 둔다
     std::unordered_map<uint32_t, FsEvent> pendingFrom;
+    // 무시 대상 이름(임시 파일 lu123.tmp 등)에서 옮겨 나간 cookie: 진짜 이름으로 들어오면 "저장"이다
+    std::unordered_set<uint32_t> ignoredFrom;
     alignas(inotify_event) char buf[64 * 1024];
 
     for (;;) {
@@ -181,6 +201,8 @@ std::vector<FsEvent> Watcher::readEvents() {
                         replacing_[from->second.fromPath] = std::chrono::steady_clock::now();
                         pendingFrom.erase(from);
                     }
+                } else if ((ev->mask & IN_MOVED_FROM) && !isDir) {
+                    ignoredFrom.insert(ev->cookie);
                 }
                 continue;
             }
@@ -215,6 +237,14 @@ std::vector<FsEvent> Watcher::readEvents() {
                         files_.insert(r);
                     }
                     out.push_back(e);
+                } else if (!isDir && ignoredFrom.erase(ev->cookie)) {
+                    // 오피스 · 편집기 저장: 임시 파일(무시 대상)에 다 쓴 뒤 진짜 이름으로 바꿔치기
+                    // 이미 있던 파일이면 "수정", 처음 저장한 파일이면 "생성 + 수정"
+                    // (원본을 먼저 백업 이름으로 옮겨 뒀다면 그 "곧 다시 만들어질 파일"이 바로 이것)
+                    if (!files_.count(r) && !replacing_.count(r)) out.push_back({EventKind::Created, r, "", false});
+                    replacing_.erase(r);
+                    files_.insert(r);
+                    out.push_back({EventKind::Modified, r, "", false});
                 } else {  // 바깥에서 들어온 것 = 새로 생김
                     out.push_back({EventKind::Created, r, "", isDir});
                     if (isDir) addRecursive(abs, &out);
@@ -254,6 +284,12 @@ std::vector<FsEvent> Watcher::readEvents() {
         if (e.isDir) forgetDir(absOf(e.fromPath));
         forgetKnown(e.fromPath);
         out.push_back({EventKind::Deleted, e.fromPath, "", e.isDir});
+    }
+    static const char* const kName[] = {"생성", "수정", "삭제", "이동", "넘침"};
+    for (auto& e : out) {
+        if (e.kind == EventKind::Overflow) LOG_WARN("inotify 큐가 넘쳐 이벤트를 놓쳤어요");
+        else LOG_DEBUG("%s %s%s%s%s", kName[int(e.kind)], e.fromPath.c_str(), e.fromPath.empty() ? "" : " -> ",
+                       e.path.c_str(), e.isDir ? "/" : "");
     }
     return out;
 }

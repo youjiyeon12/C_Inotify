@@ -34,6 +34,9 @@ public:
     std::vector<FsEvent> readEvents();
     // 마지막 오류(감시 한도 초과 등)를 꺼내고 비운다
     std::string takeError();
+    // 폴더 안(하위까지)의 항목 수를 센다. limit을 넘으면 거기서 멈추고 limit+1을 돌려준다
+    // (탐색기로 "/"나 아주 큰 폴더에 들어갔을 때 통째로 감시하지 않으려고 미리 재 본다)
+    static long long countEntries(const std::string& root, long long limit);
 
 private:
     bool addRecursive(const std::string& absDir, std::vector<FsEvent>* found);

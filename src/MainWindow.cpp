@@ -4,12 +4,14 @@
 #include <QButtonGroup>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListView>
 #include <QListWidget>
 #include <QMessageBox>
@@ -17,10 +19,12 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSocketNotifier>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QStyledItemDelegate>
 #include <QTextBlockFormat>
@@ -28,9 +32,15 @@
 #include <QTextCursor>
 #include <QTextEdit>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
+#include <algorithm>
 
 #include "CharacterStage.h"
+#include "FileBrowser.h"
+#include "HardwarePanel.h"
+#include "Log.h"
+#include "OfficeText.h"
 
 namespace {
 // 이벤트 색은 캐릭터 · 배지 · diff에서 똑같이 쓴다
@@ -39,7 +49,7 @@ const char* const kKindName[] = {"생성", "수정", "삭제", "이동"};
 const QColor kInk("#3F322B");
 const QColor kMuted("#8A7A6E");
 const QColor kLine("#EFE6DD");
-enum Roles { PathRole = Qt::UserRole, StatusRole, KindRole, PillRole, TimeRole };
+enum Roles { PathRole = Qt::UserRole, StatusRole, KindRole, PillRole, TimeRole, DetailRole, IdRole, SearchRole };
 
 // 앱 전체(드롭다운 · 대화상자 · 툴팁 포함) 공통 스타일. 값은 이 목록만 쓴다:
 //   글자 #3F322B / 흐린 글자 #8A7A6E / 테두리 #D9CCBF / 옅은 테두리 #E4D9CE / 배경 #FCF7F2
@@ -60,10 +70,11 @@ QPushButton#watch:hover { background: #4CAE6B; }
 QPushButton#watch:checked { background: #EF6F6C; }
 QPushButton#watch:checked:hover { background: #E25E5B; }
 QPushButton#watch:disabled { background: #E3EFE6; color: #8FAE98; }
-QPushButton#segLeft, QPushButton#segRight { border-radius: 0; padding: 0 26px; font-weight: 600; color: #8A7A6E; }
+QPushButton#segLeft, QPushButton#segMid, QPushButton#segRight { border-radius: 0; padding: 0 26px; font-weight: 600; color: #8A7A6E; }
 QPushButton#segLeft { border-top-left-radius: 10px; border-bottom-left-radius: 10px; }
+QPushButton#segMid { border-left: none; }
 QPushButton#segRight { border-top-right-radius: 10px; border-bottom-right-radius: 10px; border-left: none; }
-QPushButton#segLeft:checked, QPushButton#segRight:checked { background: #F1EAFE; color: #3F322B; }
+QPushButton#segLeft:checked, QPushButton#segMid:checked, QPushButton#segRight:checked { background: #F1EAFE; color: #3F322B; }
 
 QFrame#pathField { background: white; border: 1px solid #E4D9CE; border-radius: 10px; min-height: 40px; max-height: 40px; }
 QLabel#path { color: #3F322B; }
@@ -105,10 +116,20 @@ QMenu::item:selected { background: #FFF4EA; }
 QMenu::separator { height: 1px; background: #E4D9CE; margin: 4px 8px; }
 QToolTip { background: #3F322B; color: white; border: none; padding: 6px 10px; }
 QSplitter::handle { background: transparent; width: 10px; }
+
+QFrame#sidebar { background: white; border: 1px solid #E4D9CE; border-radius: 14px; }
+QLabel#sideTitle { color: #8A7A6E; font-weight: 600; padding: 4px 6px 0 6px; }
+QListWidget#quick { border: none; background: transparent; padding: 0; }
+QListWidget#quick::item { min-height: 36px; padding: 0 8px; border-radius: 8px; }
+QListWidget#quick::item:hover { background: #FFF4EA; }
+QListWidget#quick::item:selected { background: #F1EAFE; color: #3F322B; font-weight: 700; }
+QLabel#rootInfo { color: #3F322B; background: #FCF7F2; border-radius: 8px; padding: 8px; }
+QLineEdit#search { padding-left: 12px; min-height: 38px; max-height: 38px; }
+QLineEdit#pathEdit { min-height: 38px; max-height: 38px; }
 )";
 
 // 아이콘은 글리프 문자 대신 같은 굵기의 선으로 직접 그린다
-enum class Glyph { Folder, Play, Stop };
+enum class Glyph { Folder, Play, Stop, Up, Refresh };
 QIcon glyph(Glyph g, const QColor& c) {
     QPixmap pm(36, 36);  // 2배로 그려 18px로 표시
     pm.fill(Qt::transparent);
@@ -125,6 +146,17 @@ QIcon glyph(Glyph g, const QColor& c) {
         path.lineTo(5, 28);
         path.closeSubpath();
         p.drawPath(path);
+    } else if (g == Glyph::Up) {
+        p.drawLine(QPointF(18, 29), QPointF(18, 8));
+        QPolygonF v;
+        v << QPointF(9, 16) << QPointF(18, 7) << QPointF(27, 16);
+        p.drawPolyline(v);
+    } else if (g == Glyph::Refresh) {
+        p.drawArc(QRectF(8, 8, 20, 20), 60 * 16, 290 * 16);
+        QPolygonF head;
+        head << QPointF(23, 5) << QPointF(28.5, 10.5) << QPointF(21.5, 12.5);
+        p.setBrush(c);
+        p.drawPolygon(head);
     } else if (g == Glyph::Play) {
         QPolygonF tri;
         tri << QPointF(11, 8) << QPointF(28, 18) << QPointF(11, 28);
@@ -173,7 +205,7 @@ public:
     RowDelegate(int pillWidth, QObject* parent) : QStyledItemDelegate(parent), pillWidth_(pillWidth) {}
     QSize sizeHint(const QStyleOptionViewItem& opt, const QModelIndex& idx) const override {
         if (idx.data(PillRole).toString().isEmpty()) return QStyledItemDelegate::sizeHint(opt, idx);
-        return {opt.rect.width(), 54};
+        return {opt.rect.width(), idx.data(DetailRole).toString().isEmpty() ? 54 : 66};
     }
     void paint(QPainter* p, const QStyleOptionViewItem& opt, const QModelIndex& idx) const override {
         QString pill = idx.data(PillRole).toString();
@@ -210,7 +242,19 @@ public:
             x += 110;
         }
         QString text = QFontMetrics(f).elidedText(idx.data(Qt::DisplayRole).toString(), Qt::ElideMiddle, r.right() - x - 12);
-        p->drawText(QRect(x, r.top(), r.right() - x, r.height()), Qt::AlignVCenter, text);
+        QString detail = idx.data(DetailRole).toString();
+        if (detail.isEmpty()) {
+            p->drawText(QRect(x, r.top(), r.right() - x, r.height()), Qt::AlignVCenter, text);
+        } else {  // 두 줄: 경로 / 무엇이 바뀌었는지 (크기 · 줄 수 · 바뀐 글자)
+            p->drawText(QRect(x, r.top() + 8, r.right() - x, 24), Qt::AlignVCenter, text);
+            QFont small = f;  // 스타일시트가 글자 크기를 px로 정해서 pointSize가 -1일 수 있다
+            if (f.pixelSize() > 0) small.setPixelSize(std::max(10, int(f.pixelSize() * 0.86)));
+            else small.setPointSizeF(f.pointSizeF() * 0.86);
+            p->setFont(small);
+            p->setPen(kMuted);
+            p->drawText(QRect(x, r.top() + 33, r.right() - x - 12, 22), Qt::AlignVCenter,
+                        QFontMetrics(small).elidedText(detail, Qt::ElideRight, r.right() - x - 12));
+        }
         p->restore();
     }
 
@@ -285,22 +329,39 @@ QString bubbleFor(const FsEvent& e) {
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent), watcher_([this](const std::string& rel) { return tracker_.isIgnored(rel); }) {
     setWindowTitle("부엉이 파일 지킴이");
-    resize(1180, 860);
+    resize(1320, 920);
     qApp->setStyleSheet(kStyle);  // 드롭다운 · 대화상자 · 툴팁까지 같은 스타일
 
     auto* root = new QWidget;
     root->setObjectName("root");
     auto* lay = new QVBoxLayout(root);
-    lay->setContentsMargins(24, 18, 24, 20);
-    lay->setSpacing(16);
+    lay->setContentsMargins(20, 16, 20, 18);
+    lay->setSpacing(12);
     lay->addWidget(buildHeader());
-    stage_ = new CharacterStage;
-    lay->addWidget(stage_);
-    lay->addWidget(buildBar());
 
-    // 페이지 1: 실시간 목록
+    auto* body = new QHBoxLayout;
+    body->setSpacing(14);
+    body->addWidget(buildSidebar());
+    auto* main = new QVBoxLayout;
+    main->setSpacing(12);
+    // 위: 캐릭터 무대 + 하드웨어 패널
+    auto* top = new QHBoxLayout;
+    top->setSpacing(14);
+    stage_ = new CharacterStage;
+    hardware_ = new HardwarePanel;
+    hardware_->setFixedWidth(300);
+    top->addWidget(stage_, 1);
+    top->addWidget(hardware_);
+    main->addLayout(top);
+    main->addWidget(buildBar());
+
+    // 페이지 1: 탐색기
+    browser_ = new FileBrowser;
+    connect(browser_, &FileBrowser::folderActivated, this, &MainWindow::navigate);
+    connect(browser_, &FileBrowser::fileActivated, this, &MainWindow::openFile);
+    // 페이지 2: 실시간 목록
     events_ = makeList("실시간 이벤트 목록", 84);  // "이름 변경"이 들어가는 폭
-    // 페이지 2: 바뀐 파일 + 바뀐 줄
+    // 페이지 3: 바뀐 파일 + 바뀐 줄
     changes_ = makeList("바뀐 파일 목록", 96);
     connect(changes_, &QListWidget::currentRowChanged, this, &MainWindow::showChangeDiff);
     diffView_ = new QTextEdit;
@@ -312,12 +373,15 @@ MainWindow::MainWindow(QWidget* parent)
     split->addWidget(changes_);
     split->addWidget(diffView_);
     split->setStretchFactor(1, 2);
-    split->setSizes({420, 640});
+    split->setSizes({380, 620});
 
     pages_ = new QStackedWidget;
+    pages_->addWidget(browser_);
     pages_->addWidget(events_);
     pages_->addWidget(split);
-    lay->addWidget(pages_, 1);
+    main->addWidget(pages_, 1);
+    body->addLayout(main, 1);
+    lay->addLayout(body, 1);
     setCentralWidget(root);
 
     statusTimer_ = new QTimer(this);
@@ -328,18 +392,36 @@ MainWindow::MainWindow(QWidget* parent)
     // 캐릭터를 누르면 그 종류만 보기
     connect(stage_, &CharacterStage::characterClicked, this, [this](int kind) {
         filter_->setCurrentIndex(kind + 1);
-        showPage(0);
+        showPage(PageLive);
     });
 
-    pages_->setEnabled(false);
+    // 단축키: Alt+↑ / Backspace 위로, F5 새로고침, Ctrl+F 검색, Ctrl+L 경로 입력
+    auto shortcut = [this](const QKeySequence& k, auto fn) {
+        auto* s = new QShortcut(k, this);
+        connect(s, &QShortcut::activated, this, fn);
+    };
+    shortcut(QKeySequence(Qt::ALT | Qt::Key_Up), [this] { goUp(); });
+    shortcut(QKeySequence(Qt::Key_F5), [this] { refreshAll(); });
+    shortcut(QKeySequence::Find, [this] { search_->setFocus(); search_->selectAll(); });
+    shortcut(QKeySequence(Qt::CTRL | Qt::Key_L), [this] { pathEdit_->setFocus(); pathEdit_->selectAll(); });
+    auto* back = new QShortcut(QKeySequence(Qt::Key_Backspace), browser_);
+    back->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(back, &QShortcut::activated, this, [this] { goUp(); });
+
+    setPlaceholder(events_, "폴더에 들어가면 감시를 시작해요");
+    setPlaceholder(changes_, "감시 중인 폴더가 없어요");
+    showNote(diffView_, "파일을 선택하세요");
     controls_->setEnabled(false);
-    watchBtn_->setEnabled(false);
-    setPlaceholder(events_, "폴더를 열어 주세요");
-    stage_->say("폴더를 열어 줘");
+    stage_->say("폴더에 들어가면 지켜볼게!");
     updateWatchButton();
+    updateRootLabel();
+    LOG_INFO("앱 시작");
 }
 
-MainWindow::~MainWindow() { delete notifier_; }
+MainWindow::~MainWindow() {
+    delete notifier_;
+    LOG_INFO("앱 종료");
+}
 
 QWidget* MainWindow::buildHeader() {
     auto* w = new QWidget;
@@ -347,27 +429,41 @@ QWidget* MainWindow::buildHeader() {
     h->setContentsMargins(0, 0, 0, 0);
     h->setSpacing(10);
 
-    // 흰 경로 상자 (폴더 아이콘 + 경로)
-    auto* field = new QFrame;
-    field->setObjectName("pathField");
-    auto* fh = new QHBoxLayout(field);
-    fh->setContentsMargins(12, 0, 12, 0);
-    fh->setSpacing(8);
-    auto* folder = new QLabel;
-    folder->setPixmap(glyph(Glyph::Folder, kMuted).pixmap(18, 18));
-    pathLabel_ = new QLabel("폴더를 열어 주세요");
-    pathLabel_->setObjectName("path");
-    pathLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    pathLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    fh->addWidget(folder);
-    fh->addWidget(pathLabel_, 1);
-    h->addWidget(field, 1);
+    upBtn_ = new QPushButton(glyph(Glyph::Up, kInk), "위로");
+    upBtn_->setToolTip("상위 폴더로 (Alt+↑, Backspace)");
+    connect(upBtn_, &QPushButton::clicked, this, &MainWindow::goUp);
+    h->addWidget(upBtn_);
+    auto* refresh = new QPushButton(glyph(Glyph::Refresh, kInk), "새로고침");
+    refresh->setToolTip("목록과 변경사항 다시 읽기 (F5)");
+    connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshAll);
+    h->addWidget(refresh);
 
-    auto* openBtn = new QPushButton(glyph(Glyph::Folder, kInk), "폴더 열기");
-    openBtn->setShortcut(QKeySequence::Open);
-    openBtn->setToolTip("감시할 폴더 고르기 (Ctrl+O)");
-    connect(openBtn, &QPushButton::clicked, this, &MainWindow::chooseFolder);
-    h->addWidget(openBtn);
+    // 경로 상자: 지금 보고 있는 폴더. 직접 쳐서 Enter로 이동할 수도 있다 (~ 사용 가능)
+    pathEdit_ = new QLineEdit;
+    pathEdit_->setObjectName("pathEdit");
+    pathEdit_->addAction(glyph(Glyph::Folder, kMuted), QLineEdit::LeadingPosition);
+    pathEdit_->setToolTip("폴더 경로를 쳐서 Enter로 이동 (Ctrl+L)");
+    pathEdit_->setAccessibleName("지금 폴더 경로");
+    connect(pathEdit_, &QLineEdit::returnPressed, this, [this] {
+        QString t = pathEdit_->text().trimmed();
+        if (t == "~" || t.startsWith("~/")) t = QDir::homePath() + t.mid(1);
+        if (QFileInfo(t).isDir()) navigate(t);
+        else {
+            stage_->say("그런 폴더는 없어");
+            pathEdit_->setText(browser_->folder());
+        }
+    });
+    h->addWidget(pathEdit_, 1);
+
+    search_ = new QLineEdit;
+    search_->setObjectName("search");
+    search_->setPlaceholderText("이름 검색");
+    search_->setClearButtonEnabled(true);
+    search_->setFixedWidth(220);
+    search_->setToolTip("이름에 이 글자가 든 것만 보기 (대소문자 무시, Ctrl+F)");
+    search_->setAccessibleName("이름 검색");
+    connect(search_, &QLineEdit::textChanged, this, &MainWindow::applySearch);
+    h->addWidget(search_);
 
     watchBtn_ = new QPushButton;
     watchBtn_->setObjectName("watch");
@@ -377,33 +473,97 @@ QWidget* MainWindow::buildHeader() {
     return w;
 }
 
-// [실시간 | 변경사항]              오른쪽: 페이지별 버튼
+// 왼쪽: 자주 가는 폴더 바로가기 + 지금 감시 중인 폴더
+QWidget* MainWindow::buildSidebar() {
+    auto* side = new QFrame;
+    side->setObjectName("sidebar");
+    side->setFixedWidth(200);
+    auto* v = new QVBoxLayout(side);
+    v->setContentsMargins(10, 12, 10, 12);
+    v->setSpacing(8);
+    auto* title = new QLabel("바로가기");
+    title->setObjectName("sideTitle");
+    v->addWidget(title);
+
+    quick_ = new QListWidget;
+    quick_->setObjectName("quick");
+    quick_->setAccessibleName("바로가기");
+    quick_->setIconSize(QSize(18, 18));
+    struct Place {
+        QString label;
+        QString path;
+    };
+    QList<Place> places = {{"홈", QDir::homePath()}};
+    const std::pair<QStandardPaths::StandardLocation, const char*> known[] = {
+        {QStandardPaths::DesktopLocation, "바탕화면"},
+        {QStandardPaths::DownloadLocation, "다운로드"},
+        {QStandardPaths::DocumentsLocation, "문서"},
+        {QStandardPaths::PicturesLocation, "사진"}};
+    for (auto& [loc, label] : known) {
+        QString p = QStandardPaths::writableLocation(loc);
+        if (!p.isEmpty() && p != QDir::homePath() && QFileInfo(p).isDir()) places.push_back({label, p});
+    }
+    places.push_back({"실행한 폴더", QDir::currentPath()});
+    for (auto& pl : places) {
+        auto* it = new QListWidgetItem(glyph(Glyph::Folder, kMuted), pl.label);
+        it->setData(PathRole, pl.path);
+        it->setToolTip(pl.path);
+        quick_->addItem(it);
+    }
+    connect(quick_, &QListWidget::itemClicked, this,
+            [this](QListWidgetItem* it) { navigate(it->data(PathRole).toString()); });
+    v->addWidget(quick_, 1);
+
+    auto* other = new QPushButton("다른 폴더…");
+    other->setShortcut(QKeySequence::Open);
+    other->setToolTip("폴더 고르기 (Ctrl+O)");
+    connect(other, &QPushButton::clicked, this, &MainWindow::chooseFolder);
+    v->addWidget(other);
+
+    auto* watchTitle = new QLabel("감시 중인 폴더");
+    watchTitle->setObjectName("sideTitle");
+    v->addWidget(watchTitle);
+    rootLabel_ = new QLabel;
+    rootLabel_->setObjectName("rootInfo");
+    rootLabel_->setWordWrap(true);
+    rootLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    v->addWidget(rootLabel_);
+    return side;
+}
+
+// [탐색기 | 실시간 | 변경사항]              오른쪽: 페이지별 버튼
 QWidget* MainWindow::buildBar() {
     auto* w = new QWidget;
     auto* h = new QHBoxLayout(w);
     h->setContentsMargins(0, 0, 0, 0);
     h->setSpacing(10);
 
+    segBrowser_ = new QPushButton("탐색기");
+    segBrowser_->setObjectName("segLeft");
     segLive_ = new QPushButton("실시간");
-    segLive_->setObjectName("segLeft");
+    segLive_->setObjectName("segMid");
     segChanges_ = new QPushButton("변경사항");
     segChanges_->setObjectName("segRight");
     auto* group = new QButtonGroup(w);
     int page = 0;
-    for (auto* b : {segLive_, segChanges_}) {
+    for (auto* b : {segBrowser_, segLive_, segChanges_}) {
         b->setCheckable(true);
-        b->setMinimumWidth(140);  // 글자 수가 바뀌어도("변경사항 (12)") 잘리지 않게
-        group->addButton(b, page++);
+        b->setMinimumWidth(130);  // 글자 수가 바뀌어도("변경사항 (12)") 잘리지 않게
+        group->addButton(b, page);
+        connect(b, &QPushButton::clicked, this, [this, page] { showPage(page); });
+        ++page;
     }
-    segLive_->setChecked(true);
-    connect(segLive_, &QPushButton::clicked, this, [this] { showPage(0); });
-    connect(segChanges_, &QPushButton::clicked, this, [this] { showPage(1); });
+    segBrowser_->setChecked(true);
     auto* seg = new QHBoxLayout;
     seg->setSpacing(0);
+    seg->addWidget(segBrowser_);
     seg->addWidget(segLive_);
     seg->addWidget(segChanges_);
     h->addLayout(seg);
     h->addStretch(1);
+
+    // 탐색기 페이지: 오른쪽은 비움 (위쪽 버튼으로 충분)
+    auto* none = new QWidget;
 
     // 실시간 페이지: 종류 거르기 + 화면 지우기
     auto* live = new QWidget;
@@ -442,6 +602,7 @@ QWidget* MainWindow::buildBar() {
     ch->addWidget(resetBtn);
 
     controls_ = new QStackedWidget;
+    controls_->addWidget(none);
     controls_->addWidget(live);
     controls_->addWidget(chg);
     controls_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
@@ -452,14 +613,72 @@ QWidget* MainWindow::buildBar() {
 void MainWindow::showPage(int page) {
     pages_->setCurrentIndex(page);
     controls_->setCurrentIndex(page);
-    (page == 0 ? segLive_ : segChanges_)->setChecked(true);
+    (page == PageBrowser ? segBrowser_ : page == PageLive ? segLive_ : segChanges_)->setChecked(true);
 }
 
-// ---------------- 폴더 열기 · 감시 ----------------
+// ---------------- 탐색 ----------------
+
+bool MainWindow::insideRoot(const QString& path) const {
+    if (!tracker_.isOpen()) return false;
+    QString root = q(tracker_.root());
+    return path == root || path.startsWith(root == "/" ? root : root + '/');
+}
+
+void MainWindow::navigate(const QString& path) {
+    QString canon = QDir(path).canonicalPath();
+    if (canon.isEmpty() || !browser_->setFolder(canon)) {
+        stage_->say("그 폴더는 열 수 없어");
+        LOG_WARN("폴더를 열 수 없음: %s", toStd(path).c_str());
+        return;
+    }
+    pathEdit_->setText(canon);
+    upBtn_->setEnabled(canon != "/");
+    for (int i = 0; i < quick_->count(); ++i)  // 바로가기에서 지금 폴더 표시
+        if (QDir(quick_->item(i)->data(PathRole).toString()).canonicalPath() == canon) {
+            QSignalBlocker b(quick_);
+            quick_->setCurrentRow(i);
+        }
+    if (insideRoot(canon)) {  // 감시 폴더 안을 돌아다니는 중: 감시 · 기준은 그대로
+        browser_->setMarks(q(tracker_.root()), lastChanges_);
+        return;
+    }
+    // 감시 폴더 밖: 그 폴더를 새로 감시한다. 단, "/"나 아주 큰 폴더는 통째로 감시하지 않는다
+    constexpr long long kMaxEntries = 30000;
+    if (canon == "/" || Watcher::countEntries(toStd(canon), kMaxEntries) > kMaxEntries) {
+        browser_->setMarks({}, {});
+        stage_->say(tracker_.isOpen() ? "여긴 너무 커서, 감시는 원래 폴더 그대로 할게"
+                                      : "여긴 너무 커서 감시는 안 할게. 더 안쪽으로 들어가 줘");
+        LOG_INFO("너무 큰 폴더라 감시하지 않음: %s", toStd(canon).c_str());
+        return;
+    }
+    openFolder(canon);
+}
+
+void MainWindow::goUp() {
+    QString cur = browser_->folder();
+    if (cur.isEmpty() || cur == "/") return;
+    QDir d(cur);
+    if (d.cdUp()) navigate(d.absolutePath());
+}
+
+void MainWindow::refreshAll() {
+    browser_->refresh();
+    refreshStatus();
+}
+
+void MainWindow::openFile(const QString& path) {
+    // 리눅스 기본 프로그램으로 연다 (xdg-open과 같음)
+    if (QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+        LOG_INFO("파일 열기: %s", toStd(path).c_str());
+        return;
+    }
+    LOG_WARN("열 프로그램을 찾지 못함: %s", toStd(path).c_str());
+    stage_->say("이 파일을 열 프로그램이 없어");
+}
 
 void MainWindow::chooseFolder() {
     // 앱 스타일을 따르게 Qt 자체 대화상자를 쓰고, 폴더 고르기에 필요 없는 "파일 형식" 줄은 숨긴다
-    QFileDialog d(this, "감시할 폴더 고르기", tracker_.isOpen() ? q(tracker_.root()) : QDir::homePath());
+    QFileDialog d(this, "열 폴더 고르기", browser_->folder().isEmpty() ? QDir::homePath() : browser_->folder());
     d.setFileMode(QFileDialog::Directory);
     d.setOptions(QFileDialog::ShowDirsOnly | QFileDialog::DontUseNativeDialog);
     d.setLabelText(QFileDialog::LookIn, "위치");
@@ -469,8 +688,10 @@ void MainWindow::chooseFolder() {
     for (const char* name : {"fileTypeCombo", "fileTypeLabel"})
         if (auto* w = d.findChild<QWidget*>(name)) w->hide();
     d.resize(820, 520);
-    if (d.exec() == QDialog::Accepted && !d.selectedFiles().isEmpty()) openFolder(d.selectedFiles().first());
+    if (d.exec() == QDialog::Accepted && !d.selectedFiles().isEmpty()) navigate(d.selectedFiles().first());
 }
+
+// ---------------- 감시 ----------------
 
 void MainWindow::openFolder(const QString& path) {
     if (watching()) stopWatch();
@@ -481,16 +702,19 @@ void MainWindow::openFolder(const QString& path) {
         warn(this, "폴더를 열 수 없어요", q(err));
         return;
     }
+    feed_.reset(tracker_.root(), [this](const std::string& rel) { return tracker_.before(rel); });
     baseTime_ = QDateTime::currentSecsSinceEpoch();
-    pathLabel_->setText(q(tracker_.root()));
-    pathLabel_->setToolTip(q(tracker_.root()));
-    pages_->setEnabled(true);
+    LOG_INFO("감시 폴더: %s", tracker_.root().c_str());
     controls_->setEnabled(true);
-    watchBtn_->setEnabled(true);
     setPlaceholder(events_, "아직 이벤트 없음");
     stage_->resetCounts();
+    if (!insideRoot(browser_->folder())) {
+        browser_->setFolder(q(tracker_.root()));
+        pathEdit_->setText(browser_->folder());
+    }
     refreshStatus();
     startWatch();
+    if (watching()) stage_->say("여기를 지켜볼게!");
 }
 
 void MainWindow::toggleWatch() {
@@ -515,6 +739,7 @@ void MainWindow::startWatch() {
     stage_->setWatching(true);
     stage_->say(warn.empty() ? QString("감시 시작!") : q(warn));
     updateWatchButton();
+    updateRootLabel();
     refreshStatus();  // 쉬는 동안 바뀐 것도 반영
 }
 
@@ -525,26 +750,33 @@ void MainWindow::stopWatch() {
     stage_->setWatching(false);
     stage_->say("쉬는 중… zzz");
     updateWatchButton();
+    updateRootLabel();
 }
 
 void MainWindow::onInotifyReady() {
     auto events = watcher_.readEvents();
-    qint64 now = QDateTime::currentSecsSinceEpoch();
+    qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    // 1) 지웠다 다시 만든 파일 기억 (변경사항에 "다시 만듦"으로 표시) — 합치기 전의 이벤트로 판단
     for (auto& e : events) {
-        if (e.kind == EventKind::Overflow) {
-            stage_->say("너무 많아서 몇 개 놓쳤어");
-            continue;
-        }
-        QString text = e.kind == EventKind::Moved ? q(e.fromPath) + "  →  " + q(e.path) : q(e.path);
-        addEventRow(now, int(e.kind), e.isDir, text, isRename(e) ? QString("이름 변경") : QString(kKindName[int(e.kind)]));
-        // 기준 이후 지웠다가 같은 이름으로 다시 만든 파일을 기억 (변경사항에 "다시 만듦"으로 표시)
         QString path = q(e.path);
         if (e.kind == EventKind::Deleted || (e.kind == EventKind::Moved && !e.fromPath.empty()))
             deletedSinceBase_.insert(e.kind == EventKind::Moved ? q(e.fromPath) : path);
         if ((e.kind == EventKind::Created || e.kind == EventKind::Moved) && deletedSinceBase_.contains(path))
             recreated_.insert(path);
-        stage_->react(e.kind, bubbleFor(e));
         if (e.path == ".trackignore") tracker_.loadIgnore();
+    }
+    // 2) 같은 파일에 몰린 이벤트는 한 줄로 합치고, 줄마다 무엇이 바뀌었는지 설명을 붙인다
+    for (const FeedItem& item : feed_.add(events, nowMs)) {
+        if (item.ev.kind == EventKind::Overflow) {
+            stage_->say("너무 많아서 몇 개 놓쳤어");
+            continue;
+        }
+        if (item.merged) {
+            if (auto* row = findEventRow(item.id)) updateEventRow(row, item);
+            continue;
+        }
+        addEventRow(item, nowMs / 1000);
+        stage_->react(item.ev.kind, bubbleFor(item.ev));
     }
     std::string warn = watcher_.takeError();
     if (!warn.empty()) stage_->say(q(warn));
@@ -552,24 +784,56 @@ void MainWindow::onInotifyReady() {
     if (watcher_.hasPending()) QTimer::singleShot(2100, this, [this] { if (watching()) onInotifyReady(); });
 }
 
-void MainWindow::addEventRow(qint64 when, int kind, bool isDir, const QString& text, const QString& pill) {
+void MainWindow::updateEventRow(QListWidgetItem* it, const FeedItem& item) {
+    const FsEvent& e = item.ev;
+    QString text = e.kind == EventKind::Moved ? q(e.fromPath) + "  →  " + q(e.path) : q(e.path);
+    it->setText((e.isDir ? "[폴더] " : "") + text);
+    it->setData(KindRole, int(e.kind));
+    it->setData(PillRole, isRename(e) ? QString("이름 변경") : QString(kKindName[int(e.kind)]));
+    it->setData(DetailRole, q(item.detail));
+    it->setData(SearchRole, text);
+    it->setToolTip(item.detail.empty() ? text : text + "\n" + q(item.detail));
+    // 내용이 바뀌면 줄 높이도 바뀔 수 있다
+    it->setSizeHint(QSize());
+}
+
+QListWidgetItem* MainWindow::findEventRow(quint64 id) const {
+    // 합쳐지는 줄은 방금(350ms 안) 올린 줄이라 맨 위 근처에 있다
+    for (int i = 0; i < std::min(events_->count(), 200); ++i)
+        if (events_->item(i)->data(IdRole).toULongLong() == id) return events_->item(i);
+    return nullptr;
+}
+
+void MainWindow::addEventRow(const FeedItem& item, qint64 when) {
     if (events_->count() == 1 && isPlaceholder(events_->item(0))) events_->clear();
-    auto* it = new QListWidgetItem((isDir ? "[폴더] " : "") + text);
-    it->setData(KindRole, kind);
-    it->setData(PillRole, pill);
+    auto* it = new QListWidgetItem;
+    it->setData(IdRole, quint64(item.id));
     it->setData(TimeRole, QDateTime::fromSecsSinceEpoch(when).toString("HH:mm:ss"));
-    it->setToolTip(text);
+    updateEventRow(it, item);
     events_->insertItem(0, it);
-    int f = filter_->currentIndex();
-    it->setHidden(f != 0 && f - 1 != kind);
+    applyFilter();
     while (events_->count() > 1000) delete events_->takeItem(events_->count() - 1);
 }
 
 void MainWindow::applyFilter() {
     int f = filter_->currentIndex();
+    QString s = search_->text().trimmed();
     for (int i = 0; i < events_->count(); ++i) {
         auto* it = events_->item(i);
-        if (!isPlaceholder(it)) it->setHidden(f != 0 && f - 1 != it->data(KindRole).toInt());
+        if (isPlaceholder(it)) continue;
+        bool kindOk = f == 0 || f - 1 == it->data(KindRole).toInt();
+        bool textOk = s.isEmpty() || it->data(SearchRole).toString().contains(s, Qt::CaseInsensitive);
+        it->setHidden(!(kindOk && textOk));
+    }
+}
+
+void MainWindow::applySearch() {
+    QString s = search_->text().trimmed();
+    browser_->setFilter(s);
+    applyFilter();
+    for (int i = 0; i < changes_->count(); ++i) {
+        auto* it = changes_->item(i);
+        if (!isPlaceholder(it)) it->setHidden(!s.isEmpty() && !it->text().contains(s, Qt::CaseInsensitive));
     }
 }
 
@@ -579,10 +843,12 @@ void MainWindow::refreshStatus() {
     if (!tracker_.isOpen()) return;
     QString keep = changes_->currentItem() ? changes_->currentItem()->data(PathRole).toString() : QString();
     auto list = tracker_.status();
+    lastChanges_.clear();
     {
         QSignalBlocker block(changes_);
         changes_->clear();
         for (auto& c : list) {
+            lastChanges_.insert(q(c.path), c.status);
             auto* it = new QListWidgetItem(q(c.path));
             it->setData(PathRole, q(c.path));
             it->setData(StatusRole, int(c.status));
@@ -598,15 +864,23 @@ void MainWindow::refreshStatus() {
     }
     segChanges_->setText(list.empty() ? "변경사항" : QString("변경사항 (%1)").arg(list.size()));
     baseLabel_->setText(QDateTime::fromSecsSinceEpoch(baseTime_).toString("HH:mm:ss") + " 이후");
+    // 탐색기: 감시 폴더 안을 보고 있으면 목록을 다시 읽고 바뀐 파일에 표시
+    if (insideRoot(browser_->folder())) {
+        browser_->refresh();
+        browser_->setMarks(q(tracker_.root()), lastChanges_);
+    }
+    applySearch();
     showChangeDiff();
 }
 
 void MainWindow::resetBaseline() {
     if (!tracker_.isOpen()) return;
     tracker_.resetBaseline();
+    feed_.clearMemory();
     deletedSinceBase_.clear();
     recreated_.clear();
     baseTime_ = QDateTime::currentSecsSinceEpoch();
+    LOG_INFO("기준 다시 잡음: %s", tracker_.root().c_str());
     stage_->celebrate("여기서부터 다시 볼게!");
     refreshStatus();
 }
@@ -621,22 +895,29 @@ void MainWindow::showChangeDiff() {
 void MainWindow::renderDiff(const std::string& rel, char status, const std::optional<std::string>& before,
                             const std::optional<std::string>& after) {
     QTextEdit* view = diffView_;
+    const bool isDoc = office::isOffice(rel);
+    const QString maxMb = QString::number(Tracker::kMaxKeep / (1024 * 1024));
     if (!rel.empty() && rel.back() == '/') return showNote(view, status == 'A' ? "새 폴더" : "삭제된 폴더");
     if (status != 'A' && !before) {  // 기준 때 내용을 안 담아 둔 파일
         switch (tracker_.whyNoBefore(rel)) {
-            case NoBefore::Binary: return showNote(view, "바이너리 파일이라 줄 비교를 하지 않아요.");
+            case NoBefore::Binary:
+                return showNote(view, isDoc ? "기준 때 문서 글자를 읽지 못했어요 (저장 도중이었거나 손상된 파일)."
+                                            : "바이너리 파일이라 줄 비교를 하지 않아요.");
             case NoBefore::OverBudget:
                 return showNote(view, QString("폴더가 커서 이 파일의 기준 내용은 담아 두지 못했어요. "
                                               "(기준 내용은 모두 합쳐 %1MB까지만 기억해요)")
                                           .arg(Tracker::kKeepBudget / (1024 * 1024)));
-            case NoBefore::TooBig: return showNote(view, "1MB가 넘는 파일은 줄 비교를 하지 않아요.");
+            case NoBefore::TooBig:
+                return showNote(view, isDoc ? QString("100MB가 넘는 문서는 비교하지 않아요.")
+                                            : QString("%1MB가 넘는 파일은 줄 비교를 하지 않아요.").arg(maxMb));
             default: return showNote(view, "줄 비교를 할 수 없는 파일이에요.");
         }
     }
-    if (status != 'D' && !after) {  // 지금 파일이 너무 크거나, 그 사이 지워져서 못 읽음
+    if (status != 'D' && !after) {  // 지금 파일이 너무 크거나, 그 사이 지워졌거나, 문서를 못 읽음
         QFileInfo fi(QDir(q(tracker_.root())).filePath(q(rel)));
+        if (isDoc && fi.exists()) return showNote(view, "문서 글자를 읽지 못했어요 (저장 도중이거나 손상된 파일).");
         return showNote(view, fi.exists() && fi.size() > qint64(Tracker::kMaxKeep)
-                                  ? QString("1MB가 넘는 파일은 줄 비교를 하지 않아요.")
+                                  ? QString("%1MB가 넘는 파일은 줄 비교를 하지 않아요.").arg(maxMb)
                                   : QString("파일을 읽을 수 없어요."));
     }
     std::string a = before.value_or(""), b = after.value_or("");
@@ -655,36 +936,106 @@ void MainWindow::renderDiff(const std::string& rel, char status, const std::opti
     cf.setFontWeight(QFont::Bold);
     cur.setCharFormat(cf);
     cur.insertText(q(rel) + QString("    +%1  −%2").arg(added).arg(removed) +
-                   (added + removed == 0 ? "   (내용 같음)" : ""));
+                   (added + removed == 0 ? "   (내용 같음)" : "") + (isDoc ? "   · 문서 안의 글자를 비교" : ""));
     cf.setFontWeight(QFont::Normal);
-    // 줄이 아주 많으면 앞부분만 그린다 (한 줄씩 넣는 게 느려서 화면이 멈춘다)
-    constexpr size_t kMaxShownLines = 3000;
-    if (lines.size() > kMaxShownLines) {
-        size_t hidden = lines.size() - kMaxShownLines;
-        lines.resize(kMaxShownLines);
-        lines.push_back({'.', QString("… 나머지 %1줄은 생략했어요").arg(hidden).toStdString()});
+
+    // 보여 줄 줄 고르기: 바뀐 줄 앞뒤 3줄만 두고, 그 사이 안 바뀐 줄은 "⋯ N줄 같음" 한 줄로 접는다
+    constexpr size_t kContext = 3;
+    std::vector<char> show(lines.size(), 0);
+    for (size_t i = 0; i < lines.size(); ++i)
+        if (lines[i].op != ' ')
+            for (size_t j = i >= kContext ? i - kContext : 0; j <= std::min(lines.size() - 1, i + kContext); ++j)
+                show[j] = 1;
+    if (added + removed == 0) std::fill(show.begin(), show.end(), 1);  // 같으면 전부 (접을 이유가 없음)
+
+    // 이어진 "지운 줄들" 다음 "넣은 줄들"은 하나씩 짝지어, 줄 안에서 바뀐 글자를 진하게 칠한다
+    std::vector<std::vector<DiffLine>> segs(lines.size());
+    for (size_t i = 0; i < lines.size();) {
+        if (lines[i].op != '-') {
+            ++i;
+            continue;
+        }
+        size_t d0 = i;
+        while (i < lines.size() && lines[i].op == '-') ++i;
+        size_t a0 = i;
+        while (i < lines.size() && lines[i].op == '+') ++i;
+        size_t pairs = std::min(a0 - d0, i - a0);
+        for (size_t k = 0; k < pairs; ++k) {
+            const std::string &x = lines[d0 + k].text, &y = lines[a0 + k].text;
+            if (x.size() > 2000 || y.size() > 2000) continue;
+            auto cd = Tracker::diffChars(x, y);
+            for (auto& s : cd) {
+                if (s.op != '+') segs[d0 + k].push_back(s);
+                if (s.op != '-') segs[a0 + k].push_back(s);
+            }
+        }
     }
-    for (auto& l : lines) {
-        if (l.op == '.') {
-            bf.setBackground(Qt::white);
-            cf.setForeground(kMuted);
-            cur.insertBlock(bf, cf);
+
+    constexpr size_t kMaxShownLines = 3000;  // 한 줄씩 넣는 게 느려서 너무 많으면 앞부분만
+    size_t shown = 0;
+    auto note = [&](const QString& t) {
+        bf.setBackground(QColor("#FAF6F1"));
+        cf.setForeground(kMuted);
+        cf.setBackground(Qt::transparent);
+        cur.insertBlock(bf, cf);
+        cur.insertText(t);
+    };
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (!show[i]) {
+            size_t j = i;
+            while (j < lines.size() && !show[j]) ++j;
+            note(QString("   ⋯ %1줄 같음").arg(j - i));
+            i = j - 1;
+            continue;
+        }
+        if (++shown > kMaxShownLines) {
+            note(QString("   … 나머지는 생략했어요 (줄이 너무 많아요)"));
+            break;
+        }
+        const DiffLine& l = lines[i];
+        bool add = l.op == '+', del = l.op == '-';
+        QColor lineBg = add ? QColor("#E7F6EC") : del ? QColor("#FDECEC") : QColor(Qt::white);
+        QColor ink = add ? QColor("#1E7A3C") : del ? QColor("#B03A37") : kInk;
+        bf.setBackground(lineBg);
+        cf.setForeground(ink);
+        cf.setBackground(Qt::transparent);
+        cur.insertBlock(bf, cf);
+        cur.insertText(QString(QChar::fromLatin1(l.op)) + "  ");
+        if (segs[i].empty()) {
             cur.insertText(q(l.text));
             continue;
         }
-        bool add = l.op == '+', del = l.op == '-';
-        bf.setBackground(add ? QColor("#E7F6EC") : del ? QColor("#FDECEC") : QColor(Qt::white));
-        cf.setForeground(add ? QColor("#1E7A3C") : del ? QColor("#B03A37") : kInk);
-        cur.insertBlock(bf, cf);
-        cur.insertText(QString(QChar::fromLatin1(l.op)) + "  " + q(l.text));
+        for (auto& s : segs[i]) {  // 줄 안에서 바뀐 글자만 진한 배경
+            QTextCharFormat sf = cf;
+            if (s.op != ' ') {
+                sf.setBackground(add ? QColor("#B5E6C4") : QColor("#F7C4C2"));
+                sf.setFontWeight(QFont::Bold);
+            }
+            cur.insertText(q(s.text), sf);
+        }
     }
     view->moveCursor(QTextCursor::Start);
 }
 
 void MainWindow::updateWatchButton() {
     bool on = watching();
+    watchBtn_->setEnabled(tracker_.isOpen());
     watchBtn_->setChecked(on);
     watchBtn_->setText(on ? "감시 중지" : "감시 시작");
     watchBtn_->setIcon(glyph(on ? Glyph::Stop : Glyph::Play, Qt::white));
-    watchBtn_->setToolTip(on ? QString("폴더 %1개 감시 중").arg(watcher_.watchCount()) : QString("감시 시작하기"));
+    watchBtn_->setToolTip(on ? QString("폴더 %1개 감시 중 — 누르면 잠시 쉬어요").arg(watcher_.watchCount())
+                             : QString("감시 다시 시작"));
+}
+
+void MainWindow::updateRootLabel() {
+    if (!tracker_.isOpen()) {
+        rootLabel_->setText("없음 — 폴더에 들어가면 그 폴더를 감시해요");
+        return;
+    }
+    QString root = q(tracker_.root());
+    QString home = QDir::homePath();
+    QString shown = root.startsWith(home) ? "~" + root.mid(home.size()) : root;
+    rootLabel_->setText(shown + (watching() ? "" : "\n(쉬는 중)"));
+    rootLabel_->setToolTip(root + "\n안쪽 폴더로 다니면 감시는 그대로, 바깥으로 나가면 그 폴더를 새로 감시해요");
+    setWindowTitle("부엉이 파일 지킴이 — " + shown);
 }
