@@ -366,6 +366,29 @@ MainWindow::MainWindow(QWidget* parent)
     browser_ = new FileBrowser;
     connect(browser_, &FileBrowser::folderActivated, this, &MainWindow::navigate);
     connect(browser_, &FileBrowser::fileActivated, this, &MainWindow::openFile);
+    // 탐색기 우클릭 메뉴
+    connect(browser_, &FileBrowser::message, this, [this](const QString& t) { stage_->say(t); });
+    connect(browser_, &FileBrowser::watchRequested, this, [this](const QString& path) {
+        const QString canon = QDir(path).canonicalPath();
+        if (canon.isEmpty()) return;
+        const bool wasOpen = tracker_.isOpen();
+        if (canon != browser_->folder()) navigate(canon);  // 그 폴더로 들어가서 (처음이면 여기서 감시 시작)
+        if (browser_->folder() != canon || (!wasOpen && tracker_.isOpen())) return;
+        watchHere(canon);
+    });
+    connect(browser_, &FileBrowser::changesRequested, this, [this](const QString& abs) {
+        if (!insideRoot(abs)) return;
+        const QString root = q(tracker_.root());
+        const QString rel = abs.mid(root == "/" ? 1 : root.size() + 1);
+        for (int i = 0; i < changes_->count(); ++i) {
+            const QString p = changes_->item(i)->data(PathRole).toString();
+            if (p == rel || p == rel + '/') {
+                changes_->setCurrentRow(i);
+                showPage(PageChanges);
+                return;
+            }
+        }
+    });
     // 페이지 2: 실시간 목록
     events_ = makeList("실시간 이벤트 목록", 84);  // "이름 변경"이 들어가는 폭
     // 페이지 3: 바뀐 파일 + 바뀐 줄
@@ -485,14 +508,7 @@ QWidget* MainWindow::buildHeader() {
     switchBtn_ = new QPushButton(glyph(Glyph::Play, Qt::white), "이 폴더 감시하기");
     switchBtn_->setObjectName("switchWatch");
     switchBtn_->setVisible(false);
-    connect(switchBtn_, &QPushButton::clicked, this, [this] {
-        const QString here = browser_->folder();
-        if (here.isEmpty()) return;
-        // 하위 폴더면 좁히기(그 안의 변경사항은 남김), 상위 · 다른 폴더면 새로 감시
-        if (insideRoot(here) && here != q(tracker_.root())) narrowWatch(here);
-        else watchFolder(here);
-        updateWatchButton();
-    });
+    connect(switchBtn_, &QPushButton::clicked, this, [this] { watchHere(browser_->folder()); });
     h->addWidget(switchBtn_);
     h->addWidget(watchBtn_);
     return w;
@@ -712,6 +728,19 @@ bool MainWindow::watchFolder(const QString& canon) {
     LOG_DEBUG("감시할 폴더 %lld개 (한도 %lld): %s", dirs, limit, toStd(canon).c_str());
     openFolder(canon);
     return true;
+}
+
+void MainWindow::watchHere(const QString& here) {
+    if (here.isEmpty()) return;
+    if (tracker_.isOpen() && here == q(tracker_.root())) {  // 이미 감시 폴더: 쉬는 중이면 다시 시작만
+        if (!watching()) startWatch();
+        else stage_->say("여긴 벌써 지켜보는 중이야");
+    } else if (insideRoot(here)) {
+        narrowWatch(here);  // 하위 폴더: 좁히기 (그 안의 변경사항은 남김)
+    } else {
+        watchFolder(here);  // 상위 · 다른 폴더: 새로 감시
+    }
+    updateWatchButton();
 }
 
 void MainWindow::goUp() {

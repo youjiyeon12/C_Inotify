@@ -50,6 +50,7 @@ private:
     void openFolder(const QString& path);  // 이 폴더를 새 감시 폴더로 (기준도 새로)
     bool watchFolder(const QString& canon);  // 크기 확인 후 openFolder. 너무 커서 안 하면 false
     void narrowWatch(const QString& here);   // 감시를 하위 폴더로 좁힌다 (그 안의 기준 · 변경사항 유지)
+    void watchHere(const QString& here);     // "이 폴더 감시하기": 하위면 좁히고, 밖이면 새로 감시
     bool insideRoot(const QString& path) const;
     void toggleWatch();
     void startWatch();
