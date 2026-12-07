@@ -19,6 +19,7 @@
 #include <QFrame>
 #include <QPainter>
 #include <QPainterPath>
+#include <QProcess>
 #include <QPushButton>
 #include <QScreen>
 #include <QShortcut>
@@ -755,9 +756,27 @@ void MainWindow::refreshAll() {
     refreshStatus();
 }
 
+namespace {
+bool onWsl() {
+    QFile f("/proc/sys/kernel/osrelease");
+    return f.open(QIODevice::ReadOnly) && f.readAll().toLower().contains("microsoft");
+}
+
+// WSL: 리눅스 쪽엔 보통 "기본 프로그램"이 없다 → 윈도우 기본 프로그램으로 연다 (pptx → PowerPoint, txt → 메모장)
+bool openWithWindows(const QString& path) {
+    const QString explorer = QStandardPaths::findExecutable("explorer.exe");
+    if (explorer.isEmpty()) return false;
+    QProcess conv;  // /home/… → \\wsl.localhost\배포판\home\…
+    conv.start("wslpath", {"-w", path});
+    if (!conv.waitForFinished(3000) || conv.exitCode() != 0) return false;
+    const QString win = QString::fromUtf8(conv.readAllStandardOutput()).trimmed();
+    return !win.isEmpty() && QProcess::startDetached(explorer, {win});
+}
+}  // namespace
+
 void MainWindow::openFile(const QString& path) {
-    // 리눅스 기본 프로그램으로 연다 (xdg-open과 같음)
-    if (QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+    // WSL이면 윈도우 프로그램으로, 아니면 리눅스 기본 프로그램으로 연다 (xdg-open과 같음)
+    if ((onWsl() && openWithWindows(path)) || QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
         LOG_INFO("파일 열기: %s", toStd(path).c_str());
         return;
     }
