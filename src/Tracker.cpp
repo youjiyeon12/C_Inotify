@@ -275,9 +275,11 @@ void Tracker::loadIgnore() {
     // 편집기가 만들었다 지우는 임시 파일 (vim 스왑 · 저장 시험 파일 · 사용 기록, 백업~, emacs 잠금)은 기본으로 뺀다
     // + 오피스 프로그램의 잠금 · 임시 파일 (MS Office ~$문서.docx, LibreOffice .~lock.문서#, 저장용 *.tmp, gedit 저장 임시 파일)
     // + 이 앱(Qt)이 폴더 고르기 창을 닫을 때 쓰는 설정 파일
+    // + Node 계열 편집기 · 도구의 저장 임시 파일 (a.txt.tmp.21220.5e1b… 에 쓰고 a.txt로 바꿔치기)
     // + 무거운 폴더 (heavyDirs): 바뀌는 게 많아도 사람이 볼 일이 거의 없고, 홈을 감시할 때 잡음 · 시간의 대부분
     ignore_ = {".*.sw?", "*~",   "4913",           ".viminfo*",         ".#*",
-               "~$*",    "*.tmp", ".~lock.*#", ".goutputstream-*", "QtProject.conf*"};
+               "~$*",    "*.tmp", ".~lock.*#", ".goutputstream-*", "QtProject.conf*",
+               "*.tmp.[0-9]*"};
     ignore_.insert(ignore_.end(), heavyDirs().begin(), heavyDirs().end());
     std::istringstream in(readFile(root_ / ".trackignore").value_or(""));
     for (std::string line; std::getline(in, line);) {

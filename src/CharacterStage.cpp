@@ -121,6 +121,14 @@ void CharacterStage::resetCounts() {
     update();
 }
 
+void CharacterStage::recount(EventKind from, EventKind to) {
+    const int a = int(from), b = int(to);
+    if (a == b || a < 0 || a > 3 || b < 0 || b > 3) return;
+    if (actors_[a].count > 0) actors_[a].count--;
+    actors_[b].count++;
+    update();
+}
+
 void CharacterStage::tick() {
     t_ += kDt;
     for (auto& a : actors_) a.bounce = std::max(0.0, a.bounce - kDt / 0.8);

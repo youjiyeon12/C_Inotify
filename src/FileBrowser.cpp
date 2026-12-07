@@ -65,7 +65,12 @@ bool moveEntry(const QString& src, const QString& dst) {
     std::error_code ec;
     fs::rename(native(src), native(dst), ec);
     if (!ec) return true;
-    if (!copyEntry(src, dst)) return false;
+    // 다른 드라이브라서 못 옮긴 경우만 복사로 대신한다. 권한 없음 등 다른 이유면 원본을 건드리지 않고 실패
+    if (ec != std::errc::cross_device_link) return false;
+    if (!copyEntry(src, dst)) {
+        fs::remove_all(native(dst), ec);  // 복사하다 만 것은 치운다 (원본은 그대로)
+        return false;
+    }
     fs::remove_all(native(src), ec);
     return !ec;
 }
@@ -329,7 +334,10 @@ void FileBrowser::paste() {
         const QString src = QFileInfo(u.toLocalFile()).absoluteFilePath();
         QFileInfo fi(src);
         if (u.toLocalFile().isEmpty() || (!fi.exists() && !fi.isSymLink())) continue;
-        if (fi.isDir() && !fi.isSymLink() && (folder_ == src || folder_.startsWith(src + '/'))) {
+        // 바로가기를 거쳐 들어온 경로여도 잡히게 실제 경로끼리 비교한다 (자기 안으로 복사하면 끝없이 커진다)
+        const QString realSrc = fi.canonicalFilePath(), realHere = QFileInfo(folder_).canonicalFilePath();
+        if (fi.isDir() && !fi.isSymLink() && !realSrc.isEmpty() &&
+            (realHere == realSrc || realHere.startsWith(realSrc + '/'))) {
             emit message("폴더를 자기 안으로는 넣을 수 없어");
             continue;
         }

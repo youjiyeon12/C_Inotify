@@ -18,6 +18,8 @@ public:
     void say(const QString& bubble);                    // 부엉이가 말함
     void celebrate(const QString& bubble);              // 커밋 축하 (색종이)
     void resetCounts();
+    // 이미 센 줄의 종류가 합쳐지며 바뀌었을 때 (지웠다 바로 다시 만듦 → 삭제 -1, 수정 +1). 반응 없이 숫자만
+    void recount(EventKind from, EventKind to);
     QSize sizeHint() const override { return {900, 260}; }
 
 signals:

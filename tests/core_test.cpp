@@ -493,6 +493,13 @@ static void testRootChange() {
     fs::rename(base / "other", base / "other2");
     drain(w);
     CHECK(w.takeRootChange().kind == Watcher::RootChange::None);
+
+    // 5) 상위 폴더째 옮김 → 감시 폴더에는 이벤트가 안 오지만 상위 폴더의 MOVE_SELF로 사라짐
+    put(base / "pp/r/k.txt", "k\n");
+    CHECK(w.start((base / "pp/r").string()));
+    fs::rename(base / "pp", base / "pq");
+    drain(w);
+    CHECK(w.takeRootChange().kind == Watcher::RootChange::Gone);
     w.stop();
 
     // Tracker도 새 이름으로 옮기면 기준 · 변경사항이 그대로
@@ -875,6 +882,15 @@ int main() {
     fs::rename(dir / "lu456.tmp", dir / "new.docx");
     ev = drain(w);
     CHECK(hasEv(ev, EventKind::Created, "new.docx") && hasEv(ev, EventKind::Modified, "new.docx"));
+    // Node 계열 저장 (a.txt.tmp.<pid>.<hex>에 쓰고 바꿔치기): 읽기가 둘로 나뉘어도 임시 파일 "생성" 줄이 남지 않는다
+    put(dir / "node.txt", "1");
+    drain(w);
+    put(dir / "node.txt.tmp.21220.5e1b827d", "2");
+    ev = drain(w);
+    CHECK(ev.empty());
+    fs::rename(dir / "node.txt.tmp.21220.5e1b827d", dir / "node.txt");
+    ev = drain(w);
+    CHECK(hasEv(ev, EventKind::Modified, "node.txt") && !hasEv(ev, EventKind::Created, "node.txt"));
     // MS Word식: 원본을 임시 이름으로 옮겨 두고, 새로 쓴 임시 파일을 원래 이름으로 → "수정" (나중에 삭제로 바뀌지 않음)
     put(dir / "word.docx", "1");
     drain(w);
