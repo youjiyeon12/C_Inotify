@@ -128,7 +128,7 @@ std::string LiveFeed::describe(EventKind kind, const FileFacts* before, const Fi
             if (f.text) parts.push_back(std::to_string(countLines(*f.text)) + "줄");
         } else if (f.text) {
             if (doc == office::Kind::Pptx) parts.push_back("슬라이드 " + std::to_string(office::slideCount(*f.text)) + "장");
-            else parts.push_back("문단 " + std::to_string(countLines(*f.text)) + "개");
+            else parts.push_back("문단 " + std::to_string(countLines(office::textOnly(*f.text))) + "개");
         }
     };
 
@@ -159,9 +159,19 @@ std::string LiveFeed::describe(EventKind kind, const FileFacts* before, const Fi
                         int d = office::slideCount(*after.text) - office::slideCount(*before->text);
                         if (d) parts.push_back("슬라이드 " + signedNum(d, "장"));
                     }
-                    std::string sum = summarize(withoutSlideHead(*before->text), withoutSlideHead(*after.text));
-                    if (!sum.empty()) parts.push_back((doc == office::Kind::None ? "" : "텍스트: ") + sum);
-                    else if (*before->text == *after.text) parts.push_back("내용 같음");
+                    if (doc == office::Kind::None) {
+                        std::string sum = summarize(*before->text, *after.text);
+                        if (!sum.empty()) parts.push_back(sum);
+                        else if (*before->text == *after.text) parts.push_back("내용 같음");
+                    } else {  // 오피스: 글자와 개체(도형 · 그림 · 표)를 따로
+                        std::string sum = summarize(withoutSlideHead(office::textOnly(*before->text)),
+                                                    withoutSlideHead(office::textOnly(*after.text)));
+                        std::string obj = office::objectSummary(*before->text, *after.text);
+                        if (!sum.empty()) parts.push_back("텍스트: " + sum);
+                        if (!obj.empty()) parts.push_back("개체: " + obj);
+                        if (sum.empty() && obj.empty() && *before->text == *after.text)
+                            parts.push_back("글자 · 도형 · 표는 그대로 (서식만 바뀐 듯)");
+                    }
                 } else if (doc == office::Kind::None && before->sizeKnown && before->size == after.size) {
                     parts.push_back(readableSize(after.size));
                 }
