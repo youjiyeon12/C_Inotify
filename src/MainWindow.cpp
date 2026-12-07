@@ -1132,7 +1132,15 @@ void MainWindow::onInotifyReady() {
             continue;
         }
         if (item.merged) {
-            if (auto* row = findEventRow(item.id)) updateEventRow(row, item);
+            // 합쳐지며 줄 종류가 바뀌면(지웠다 바로 다시 만듦 → 수정) 캐릭터 숫자와 종류 거르기도 맞춘다
+            if (auto* row = findEventRow(item.id)) {
+                const auto was = EventKind(row->data(KindRole).toInt());
+                updateEventRow(row, item);
+                if (was != item.ev.kind) {
+                    stage_->recount(was, item.ev.kind);
+                    applyFilter();
+                }
+            }
             continue;
         }
         addEventRow(item, nowMs / 1000);
