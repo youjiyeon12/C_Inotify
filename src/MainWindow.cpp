@@ -1050,6 +1050,11 @@ void MainWindow::toggleWatch() {
 
 void MainWindow::startWatch() {
     if (!tracker_.isOpen()) return;
+    if (!QFileInfo(q(tracker_.root())).isDir()) {  // 감시하던 폴더가 사라진 뒤 "감시 시작"을 누름
+        stage_->say("그 폴더는 없어. '이 폴더 감시하기'로 골라 줘");
+        updateWatchButton();
+        return;
+    }
     if (!watcher_.start(tracker_.root())) {
         warn(this, "감시를 시작할 수 없어요", q(watcher_.takeError()));
         updateWatchButton();
@@ -1104,10 +1109,48 @@ void MainWindow::onInotifyReady() {
         addEventRow(item, nowMs / 1000);
         stage_->react(item.ev.kind, bubbleFor(item.ev));
     }
+    // 3) 감시 폴더 자체가 지워지거나 이름이 바뀌었으면 (안의 파일 이벤트는 위에서 이미 올렸다)
+    const auto rc = watcher_.takeRootChange();
+    if (rc.kind == Watcher::RootChange::Gone) return rootGone();
+    if (rc.kind == Watcher::RootChange::Renamed) rootRenamed(q(rc.newRoot));
     std::string warn = watcher_.takeError();
     if (!warn.empty()) stage_->say(q(warn));
     if (!events.empty()) statusTimer_->start();
     if (watcher_.hasPending()) QTimer::singleShot(2100, this, [this] { if (watching()) onInotifyReady(); });
+}
+
+void MainWindow::rootRenamed(const QString& newRoot) {
+    const QString oldRoot = q(tracker_.root());
+    if (!tracker_.relocate(toStd(newRoot))) return rootGone();
+    const QString root = q(tracker_.root());
+    feed_.setRoot(tracker_.root());
+    if (alsoWatch_.contains(oldRoot)) alsoWatch_[root] = alsoWatch_.take(oldRoot);
+    LOG_INFO("감시 폴더 이름 바뀜: %s → %s (감시 · 기준 유지)", toStd(oldRoot).c_str(), toStd(root).c_str());
+    // 기준을 잡던 중이면 옛 경로로 잡던 것이라 버려진다: 새 경로로 다시
+    const JobKind job = jobKind_;
+    if (job == JobFresh || job == JobReset) startBaseline(job == JobFresh);
+    else if (job == JobSub) startSubBaseline();
+    // 보던 곳이 감시 폴더 안이었으면 새 이름 쪽으로
+    const QString here = browser_->folder();
+    if (here == oldRoot || here.startsWith(oldRoot + '/')) navigate(root + here.mid(oldRoot.size()));
+    stage_->say(QString("%1(으)로 이름이 바뀌었네. 계속 볼게!").arg(QFileInfo(root).fileName()));
+    updateWatchButton();
+}
+
+void MainWindow::rootGone() {
+    const QString oldRoot = q(tracker_.root());
+    LOG_WARN("감시 폴더가 사라짐: %s", toStd(oldRoot).c_str());
+    cancelBaseline();
+    stopWatch();
+    // 보던 곳이 사라진 폴더 안이었으면, 남아 있는 가장 가까운 상위 폴더로
+    QString here = browser_->folder();
+    if (here == oldRoot || here.startsWith(oldRoot + '/')) {
+        while (!QFileInfo(here).isDir() && here != "/") here = QFileInfo(here).path();
+        navigate(here);
+    }
+    refreshStatus();  // 기준에 있던 것이 전부 "사라짐"으로 보인다 (무엇이 있었는지 남겨 둠)
+    stage_->say(QString("%1 폴더가 사라졌어!").arg(QFileInfo(oldRoot).fileName()));
+    updateWatchButton();
 }
 
 void MainWindow::updateEventRow(QListWidgetItem* it, const FeedItem& item) {
@@ -1383,8 +1426,9 @@ void MainWindow::updateRootLabel() {
     // 무거운 폴더(.git, node_modules, .cache …)를 뺐으면 몇 개인지 링크로 보여 준다 → 누르면 목록 창
     const auto& heavy = tracker_.heavySkipped();
     // 맨 위에 상태를 크게: 초록 ● 감시 중 / 회색 ● 쉬는 중. 지금 보는 곳이 감시 밖이면 그것도 알려 준다
-    QString html = watching() ? QString("<span style=\"color:#2E8A4E; font-weight:600;\">● 감시 중</span><br>")
-                              : QString("<span style=\"color:#8A7A6E; font-weight:600;\">● 쉬는 중</span><br>");
+    QString html = watching()                  ? QString("<span style=\"color:#2E8A4E; font-weight:600;\">● 감시 중</span><br>")
+                   : !QFileInfo(root).isDir() ? QString("<span style=\"color:#C0392B; font-weight:600;\">● 폴더가 사라졌어요</span><br>")
+                                              : QString("<span style=\"color:#8A7A6E; font-weight:600;\">● 쉬는 중</span><br>");
     html += shown.toHtmlEscaped();
     const QString here = browser_->folder();
     if (!here.isEmpty() && !insideRoot(here))

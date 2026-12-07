@@ -51,6 +51,8 @@ private:
     bool watchFolder(const QString& canon);  // 크기 확인 후 openFolder. 너무 커서 안 하면 false
     void narrowWatch(const QString& here);   // 감시를 하위 폴더로 좁힌다 (그 안의 기준 · 변경사항 유지)
     bool insideRoot(const QString& path) const;
+    void rootRenamed(const QString& newRoot);  // 감시 폴더 이름이 바뀜: 새 이름으로 계속 감시
+    void rootGone();                           // 감시 폴더가 지워짐 · 다른 곳으로 옮겨짐: 감시를 멈추고 알린다
     void toggleWatch();
     void startWatch();
     void stopWatch();

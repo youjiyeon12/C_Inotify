@@ -326,9 +326,92 @@ static void testLog(const fs::path& dir) {
     fs::remove(path);
 }
 
+// 감시 폴더 자체가 이름이 바뀌거나 지워질 때
+static void testRootChange() {
+    char tmpl[] = "/tmp/root_change_XXXXXX";
+    fs::path base = mkdtemp(tmpl);
+    put(base / "proj/a.txt", "a\n");
+    put(base / "proj/sub/b.txt", "b\n");
+
+    Watcher w;
+    CHECK(w.start((base / "proj").string()));
+    // 1) 같은 폴더 안에서 이름만 바꿈 → 새 이름으로 계속 감시 (상대 경로 그대로)
+    fs::rename(base / "proj", base / "proj2");
+    drain(w);
+    auto rc = w.takeRootChange();
+    CHECK(rc.kind == Watcher::RootChange::Renamed && rc.newRoot == (base / "proj2").string());
+    CHECK(w.root() == (base / "proj2").string());
+    CHECK(w.takeRootChange().kind == Watcher::RootChange::None);  // 한 번만
+    put(base / "proj2/sub/c.txt", "c\n");
+    auto ev = drain(w);
+    CHECK(hasEv(ev, EventKind::Created, "sub/c.txt"));
+    CHECK(w.takeRootChange().kind == Watcher::RootChange::None);  // 뒤늦은 MOVE_SELF로 "사라짐"이 되면 안 됨
+    // 바뀐 이름에서도 안쪽 이동은 그대로 잡힌다
+    fs::rename(base / "proj2/a.txt", base / "proj2/sub/a.txt");
+    CHECK(hasEv(drain(w), EventKind::Moved, "sub/a.txt", "a.txt"));
+
+    // 2) 다른 폴더로 옮김 → 사라짐
+    fs::create_directories(base / "elsewhere");
+    fs::rename(base / "proj2", base / "elsewhere/proj2");
+    drain(w);
+    CHECK(w.takeRootChange().kind == Watcher::RootChange::Gone);
+
+    // 3) 통째로 지움 → 안의 파일 삭제를 알린 뒤 사라짐
+    put(base / "p3/x.txt", "x\n");
+    CHECK(w.start((base / "p3").string()));
+    fs::remove_all(base / "p3");
+    ev = drain(w);
+    CHECK(hasEv(ev, EventKind::Deleted, "x.txt"));
+    CHECK(w.takeRootChange().kind == Watcher::RootChange::Gone);
+
+    // 4) 상위 폴더의 다른 이름 바꾸기는 상관없다
+    put(base / "p4/y.txt", "y\n");
+    put(base / "other/z.txt", "z\n");
+    CHECK(w.start((base / "p4").string()));
+    fs::rename(base / "other", base / "other2");
+    drain(w);
+    CHECK(w.takeRootChange().kind == Watcher::RootChange::None);
+    w.stop();
+
+    // Tracker도 새 이름으로 옮기면 기준 · 변경사항이 그대로
+    Tracker t;
+    CHECK(t.open((base / "p4").string(), nullptr));
+    put(base / "p4/y.txt", "y2\n");
+    fs::rename(base / "p4", base / "p5");
+    CHECK(t.relocate((base / "p5").string()));
+    auto st = t.status();
+    CHECK(st.size() == 1 && has(st, 'M', "y.txt"));
+    fs::remove_all(base);
+}
+
+// 내용은 담아 두지 않는 파일(바이너리 · 한도 초과)도 시각만 바뀌면 "고쳐짐"이 아니다
+static void testTouchUnchanged() {
+    char tmpl[] = "/tmp/touch_test_XXXXXX";
+    fs::path dir = mkdtemp(tmpl);
+    put(dir / "pic.png", std::string("\x89PNG\0\0data", 10));
+    put(dir / "a.txt", std::string(3000, 'a'));
+    put(dir / "b.txt", std::string(3000, 'b'));
+    const auto old = fs::file_time_type::clock::now() - std::chrono::hours(1);
+    for (auto* n : {"pic.png", "a.txt", "b.txt"}) fs::last_write_time(dir / n, old);
+    Tracker t;
+    t.setKeepBudget(4000);  // a.txt만 담기고 b.txt는 한도 초과
+    CHECK(t.open(dir.string(), nullptr));
+    CHECK(t.whyNoBefore("pic.png") == NoBefore::Binary);
+    CHECK(t.before("a.txt") ? !t.before("b.txt") : t.whyNoBefore("a.txt") == NoBefore::OverBudget);
+    for (auto* n : {"pic.png", "a.txt", "b.txt"}) fs::last_write_time(dir / n, fs::file_time_type::clock::now());
+    CHECK(t.status().empty());  // 시각만 바뀜
+    put(dir / "pic.png", std::string("\x89PNG\0\0DATA", 10));
+    put(dir / "b.txt", std::string(3000, 'c'));
+    auto st = t.status();
+    CHECK(st.size() == 2 && has(st, 'M', "pic.png") && has(st, 'M', "b.txt"));
+    fs::remove_all(dir);
+}
+
 int main() {
     testDiff();
     testHardware();
+    testRootChange();
+    testTouchUnchanged();
     char tmpl[] = "/tmp/tracker_test_XXXXXX";
     fs::path dir = mkdtemp(tmpl);
     std::string err;

@@ -82,6 +82,8 @@ public:
     void mergeSub(const std::string& sub, Baseline&& b);
     // 감시를 하위 폴더 하나(상대 경로)로 좁힌다. 그 폴더 안의 기준은 그대로 옮겨서, 지금까지 쌓인 변경사항이 남는다
     bool narrowTo(const std::string& sub, std::string* err);
+    // 감시 폴더 이름이 바뀌었을 때: 경로만 새 이름으로 (기준 · 변경사항은 상대 경로라 그대로)
+    bool relocate(const std::string& newRoot);
     size_t keepBudget() const { return keepBudget_; }
 
     std::vector<FileChange> status();  // 기준 대비 지금 바뀐 것 (안 바뀐 파일은 다시 읽지 않는다). 기준 없으면 빈 목록

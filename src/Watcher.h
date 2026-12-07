@@ -1,6 +1,7 @@
 #pragma once
 // inotify 래퍼: 폴더 하나를 하위 폴더까지 통째로 감시한다. Qt와 무관해서 테스트에서 바로 쓸 수 있다.
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -36,6 +37,15 @@ public:
     std::vector<FsEvent> readEvents();
     // 마지막 오류(감시 한도 초과 등)를 꺼내고 비운다
     std::string takeError();
+    // 감시 폴더 자체에 생긴 일 (readEvents 뒤에 꺼내 본다)
+    //  Renamed: 같은 상위 폴더 안에서 이름만 바뀜 → 감시는 새 이름으로 계속 (newRoot)
+    //  Gone: 지워졌거나 다른 곳으로 옮겨짐(휴지통 포함) → 더는 감시할 수 없음
+    struct RootChange {
+        enum Kind { None, Renamed, Gone } kind = None;
+        std::string newRoot;
+    };
+    RootChange takeRootChange();
+    const std::string& root() const { return root_; }
     // 폴더 안(하위까지)의 항목 수를 센다. limit을 넘으면 거기서 멈추고 limit+1을 돌려준다
     // (탐색기로 "/"나 아주 큰 폴더에 들어갔을 때 통째로 감시하지 않으려고 미리 재 본다)
     static long long countEntries(const std::string& root, long long limit);
@@ -57,6 +67,11 @@ private:
 
     int fd_ = -1;
     std::string root_;
+    int rootWd_ = -1;    // 감시 폴더 자신 (지워짐 · 옮겨짐을 받는다)
+    int parentWd_ = -1;  // 감시 폴더의 상위 폴더 (감시 폴더 이름이 바뀌면 새 이름을 알려고. 이름 바꾸기만 받는다)
+    uint32_t rootMoveCookie_ = 0;  // 상위 폴더에서 본 "감시 폴더가 옮겨 나감"의 cookie (짝 MOVED_TO를 기다림)
+    bool expectSelfMove_ = false;  // 이름 바뀜을 이미 처리했으니 뒤따라 올 MOVE_SELF는 무시
+    RootChange rootChange_;
     std::unordered_map<int, std::string> wdPath_;  // watch descriptor -> 절대 경로
     std::function<bool(const std::string&)> ignore_;
     std::string err_;
