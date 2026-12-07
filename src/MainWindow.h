@@ -57,6 +57,8 @@ private:
     void toggleWatch();
     void startWatch();
     void stopWatch();
+    bool attachWatcher();      // inotify 감시를 걸고 알림을 연결 (말풍선 · 새로고침 없이)
+    void applyTrackignore();   // .trackignore가 바뀜: 새 목록으로 감시를 다시 걸고 기준도 새로
     bool watching() const { return watcher_.fd() >= 0; }
     void addEventRow(const FeedItem& item, qint64 when);
     void updateEventRow(QListWidgetItem* it, const FeedItem& item);
@@ -88,6 +90,7 @@ private:
     LiveFeed feed_;
     QSocketNotifier* notifier_ = nullptr;
     QTimer* statusTimer_ = nullptr;
+    QTimer* ignoreTimer_ = nullptr;  // .trackignore 저장은 이벤트가 몇 번 오니 모아서 한 번만 반영
     qint64 baseTime_ = 0;
     std::thread baseJob_;                          // 기준 잡는 스레드
     std::shared_ptr<Tracker::Progress> progress_;  // 그 진행 상황 (없으면 안 도는 중)

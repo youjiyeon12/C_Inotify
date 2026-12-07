@@ -419,6 +419,10 @@ MainWindow::MainWindow(QWidget* parent)
     statusTimer_->setSingleShot(true);
     statusTimer_->setInterval(300);  // 이벤트가 몰려도 변경사항 계산은 한 번만
     connect(statusTimer_, &QTimer::timeout, this, &MainWindow::refreshStatus);
+    ignoreTimer_ = new QTimer(this);
+    ignoreTimer_->setSingleShot(true);
+    ignoreTimer_->setInterval(300);
+    connect(ignoreTimer_, &QTimer::timeout, this, &MainWindow::applyTrackignore);
     progressTimer_ = new QTimer(this);
     progressTimer_->setInterval(150);  // 기준 잡는 진행률 표시
     connect(progressTimer_, &QTimer::timeout, this, &MainWindow::showBaselineProgress);
@@ -1096,6 +1100,39 @@ void MainWindow::toggleWatch() {
     updateWatchButton();
 }
 
+bool MainWindow::attachWatcher() {
+    if (!watcher_.start(tracker_.root())) return false;
+    notifier_ = new QSocketNotifier(watcher_.fd(), QSocketNotifier::Read, this);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    connect(notifier_, &QSocketNotifier::activated, this, &MainWindow::onInotifyReady);
+#else  // Qt 5.15엔 activated 오버로드가 둘이라 이름으로 연결
+    connect(notifier_, SIGNAL(activated(int)), this, SLOT(onInotifyReady()));
+#endif
+    return true;
+}
+
+void MainWindow::applyTrackignore() {
+    if (!tracker_.isOpen()) return;
+    const std::vector<std::string> before = tracker_.ignorePatterns();
+    tracker_.loadIgnore();
+    if (tracker_.ignorePatterns() == before) return;  // 같은 내용으로 다시 저장함: 할 일 없음
+    LOG_INFO(".trackignore 바뀜: 새 목록으로 감시 · 기준 다시 (%s)", tracker_.root().c_str());
+    // inotify 감시는 처음 걸 때 무시 목록을 보고 폴더를 고른다: 새로 넣은 폴더(!build)에도 걸리게 처음부터 다시 건다
+    if (watching()) {
+        delete notifier_;  // fd를 닫기 전에 떼어야 한다
+        notifier_ = nullptr;
+        watcher_.stop();
+        if (!attachWatcher()) {
+            stage_->say(q(watcher_.takeError()));
+            updateWatchButton();
+            return;
+        }
+    }
+    // 기준도 새 목록으로 (안 그러면 새로 넣은 폴더 안 것이 전부 "새로 생김"으로, 뺀 폴더는 "사라짐"으로 보인다)
+    startBaseline(false);
+    stage_->say(".trackignore 바뀐 거 반영할게");
+}
+
 void MainWindow::startWatch() {
     if (!tracker_.isOpen()) return;
     if (!QFileInfo(q(tracker_.root())).isDir()) {  // 감시하던 폴더가 사라진 뒤 "감시 시작"을 누름
@@ -1103,17 +1140,16 @@ void MainWindow::startWatch() {
         updateWatchButton();
         return;
     }
-    if (!watcher_.start(tracker_.root())) {
+    // 쉬는 동안 .trackignore가 바뀌었을 수 있다: 새 목록으로 감시를 걸고, 달라졌으면 기준도 새로
+    const std::vector<std::string> ignoreBefore = tracker_.ignorePatterns();
+    tracker_.loadIgnore();
+    const bool ignoreChanged = tracker_.ignorePatterns() != ignoreBefore;
+    if (!attachWatcher()) {
         warn(this, "감시를 시작할 수 없어요", q(watcher_.takeError()));
         updateWatchButton();
         return;
     }
-    notifier_ = new QSocketNotifier(watcher_.fd(), QSocketNotifier::Read, this);
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    connect(notifier_, &QSocketNotifier::activated, this, &MainWindow::onInotifyReady);
-#else  // Qt 5.15엔 activated 오버로드가 둘이라 이름으로 연결
-    connect(notifier_, SIGNAL(activated(int)), this, SLOT(onInotifyReady()));
-#endif
+    if (ignoreChanged && tracker_.hasBaseline()) startBaseline(false);
     std::string warn = watcher_.takeError();
     stage_->setWatching(true);
     stage_->say(warn.empty() ? QString("감시 시작!") : q(warn));
@@ -1142,7 +1178,7 @@ void MainWindow::onInotifyReady() {
             deletedSinceBase_.insert(e.kind == EventKind::Moved ? q(e.fromPath) : path);
         if ((e.kind == EventKind::Created || e.kind == EventKind::Moved) && deletedSinceBase_.contains(path))
             recreated_.insert(path);
-        if (e.path == ".trackignore") tracker_.loadIgnore();
+        if (e.path == ".trackignore" || e.fromPath == ".trackignore") ignoreTimer_->start();  // 저장이 끝나면 한 번 반영
     }
     // 2) 같은 파일에 몰린 이벤트는 한 줄로 합치고, 줄마다 무엇이 바뀌었는지 설명을 붙인다
     for (const FeedItem& item : feed_.add(events, nowMs)) {
