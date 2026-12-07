@@ -237,6 +237,128 @@ static void testOffice(const fs::path& dir) {
     for (const char* f : {"deck.pptx", "memo.docx", "broken.docx"}) fs::remove(dir / f);
 }
 
+// 도형 · 그림 · 표도 줄로 나와서, 옮기거나 바꾸면 그 줄이 바뀐다
+static std::string shapeSlide(long long x, const std::string& fill, int cols, const std::string& cell) {
+    auto sp = "<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"사각형 3\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
+              "<p:spPr><a:xfrm rot=\"5400000\"><a:off x=\"" + std::to_string(x) + "\" y=\"1080000\"/>"
+              "<a:ext cx=\"1440000\" cy=\"720000\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>"
+              "<a:solidFill><a:srgbClr val=\"" + fill + "\"/></a:solidFill></p:spPr>"
+              "<p:txBody><a:bodyPr/><a:p><a:r><a:t>상자 글</a:t></a:r></a:p></p:txBody></p:sp>";
+    std::string title = "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"제목 1\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"title\"/>"
+                        "</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:p><a:r><a:t>제목</a:t></a:r></a:p></p:txBody></p:sp>";
+    std::string pic = "<p:pic><p:nvPicPr><p:cNvPr id=\"4\" name=\"그림 4\"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>"
+                      "<p:blipFill><a:blip r:embed=\"rId2\"/></p:blipFill><p:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/>"
+                      "<a:ext cx=\"360000\" cy=\"360000\"/></a:xfrm></p:spPr></p:pic>";
+    std::string grid, row1, row2;
+    for (int c = 0; c < cols; ++c) {
+        grid += "<a:gridCol w=\"100\"/>";
+        row1 += std::string("<a:tc><a:txBody><a:p><a:r><a:t>") + (c == 0 ? "이름" : "") + "</a:t></a:r></a:p></a:txBody></a:tc>";
+        row2 += std::string("<a:tc><a:txBody><a:p><a:r><a:t>") + (c == 0 ? cell : "") + "</a:t></a:r></a:p></a:txBody></a:tc>";
+    }
+    std::string tbl = "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"5\" name=\"표 5\"/></p:nvGraphicFramePr>"
+                      "<p:xfrm><a:off x=\"360000\" y=\"0\"/><a:ext cx=\"720000\" cy=\"360000\"/></p:xfrm>"
+                      "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\">"
+                      "<a:tbl><a:tblGrid>" + grid + "</a:tblGrid><a:tr h=\"1\">" + row1 + "</a:tr><a:tr h=\"1\">" + row2 +
+                      "</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>";
+    // 그룹 안 도형: 그룹 좌표(chOff · chExt)를 슬라이드 좌표로 바꿔야 한다 (2배 확대된 그룹)
+    std::string grp = "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"6\" name=\"그룹 6\"/></p:nvGrpSpPr><p:grpSpPr><a:xfrm>"
+                      "<a:off x=\"3600000\" y=\"0\"/><a:ext cx=\"720000\" cy=\"720000\"/><a:chOff x=\"0\" y=\"0\"/>"
+                      "<a:chExt cx=\"360000\" cy=\"360000\"/></a:xfrm></p:grpSpPr>"
+                      "<p:sp><p:nvSpPr><p:cNvPr id=\"7\" name=\"타원 7\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm>"
+                      "<a:off x=\"180000\" y=\"0\"/><a:ext cx=\"180000\" cy=\"180000\"/></a:xfrm>"
+                      "<a:prstGeom prst=\"ellipse\"/></p:spPr></p:sp></p:grpSp>";
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:a=\"x\" xmlns:p=\"y\">"
+           "<p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/>" + title + sp + pic + tbl + grp +
+           "</p:spTree></p:cSld></p:sld>";
+}
+
+static void testOfficeShapes(const fs::path& dir) {
+    const std::string rels = "<?xml version=\"1.0\"?><Relationships><Relationship Id=\"rId2\" "
+                             "Target=\"../media/image1.png\"/></Relationships>";
+    auto deck = [&](long long x, const std::string& fill, int cols, const std::string& cell, size_t img) {
+        return makeZip({{"ppt/slides/slide1.xml", shapeSlide(x, fill, cols, cell)},
+                        {"ppt/slides/_rels/slide1.xml.rels", rels},
+                        {"ppt/media/image1.png", std::string(img, 'p')}});
+    };
+    put(dir / "shapes.pptx", deck(720000, "4472c4", 2, "김치", 2048));
+    auto t = office::textOfFile((dir / "shapes.pptx").string());
+    CHECK(t.has_value());
+    const std::string s = t.value_or("");
+    CHECK(contains(s, "[1장] 제목\n"));                    // 개체 틀은 글자 줄만
+    CHECK(!contains(s, "개체 틀 \"제목 1\""));
+    CHECK(contains(s, "[1장] ▸ 도형 \"사각형 3\" · 직사각형 · 채우기 #4472C4 · 위치 2.0, 3.0cm · 크기 4.0×2.0cm · 회전 90°\n"));
+    CHECK(contains(s, "[1장] 상자 글\n"));
+    CHECK(contains(s, "[1장] ▸ 그림 \"그림 4\" · 위치 0.0, 0.0cm · 크기 1.0×1.0cm · image1.png 2.0KB\n"));
+    CHECK(contains(s, "[1장] ▸ 표 \"표 5\" · 2행 × 2열"));
+    CHECK(contains(s, "[1장] 표 \"표 5\" 1행 1열: 이름\n") && contains(s, "[1장] 표 \"표 5\" 2행 1열: 김치\n"));
+    CHECK(contains(s, "[1장] ▸ 그룹 \"그룹 6\" · 위치 10.0, 0.0cm · 크기 2.0×2.0cm\n"));
+    CHECK(contains(s, "[1장] ▸ 도형 \"타원 7\" · 타원 · 위치 11.0, 0.0cm · 크기 1.0×1.0cm\n"));  // 그룹 좌표 → 슬라이드
+    CHECK(office::isObjectLine("[1장] ▸ 그림 \"그림 4\" · 위치") && !office::isObjectLine("[1장] 제목"));
+    CHECK(!contains(office::textOnly(s), "▸") && contains(office::textOnly(s), "[1장] 제목"));
+
+    // 도형 옮기고 색 바꾸기 · 표에 열 추가 · 그림 바꿔 끼우기 → 그 줄만 바뀐다 (글자는 그대로)
+    put(dir / "shapes2.pptx", deck(1800000, "ff0000", 3, "김치", 4096));
+    auto t2 = office::textOfFile((dir / "shapes2.pptx").string()).value_or("");
+    auto d = Tracker::diffLines(s, t2);
+    int changed = 0;
+    for (auto& l : d) changed += l.op != ' ';
+    CHECK(changed == 6);  // 도형 · 그림 · 표 줄이 각각 -/+
+    CHECK(contains(t2, "채우기 #FF0000 · 위치 5.0, 3.0cm"));
+    CHECK(office::textOnly(s) == office::textOnly(t2));
+    std::string sum = office::objectSummary(s, t2);
+    CHECK(contains(sum, "[1장] 도형 \"사각형 3\" 바뀜") && contains(sum, "[1장] 그림 \"그림 4\" 바뀜") &&
+          contains(sum, "[1장] 표 \"표 5\" 바뀜"));
+    CHECK(!contains(sum, "그룹"));
+    FileFacts f1 = LiveFeed::readFacts((dir / "shapes.pptx").string()), f2 = LiveFeed::readFacts((dir / "shapes2.pptx").string());
+    std::string desc = LiveFeed::describe(EventKind::Modified, &f1, f2, "shapes2.pptx");
+    CHECK(contains(desc, "개체:") && contains(desc, "도형 \"사각형 3\" 바뀜") && !contains(desc, "텍스트:"));
+    // 서식만 바뀌어 뽑은 글이 같으면 그렇다고 알려 준다
+    desc = LiveFeed::describe(EventKind::Modified, &f1, f1, "shapes.pptx");
+    CHECK(contains(desc, "서식만"));
+
+    // docx: 표(칸별 글자) · 글 안 그림 · 떠 있는 도형(안의 글자) · 옛 형식 복사본(Fallback)은 한 번만
+    const std::string doc =
+        "<w:document><w:body><w:p><w:r><w:t>머리말</w:t></w:r></w:p>"
+        "<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>"
+        "<w:tr><w:tc><w:p><w:r><w:t>가</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>나</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>다</w:t></w:r></w:p></w:tc></w:tr>"
+        "<w:tr><w:tc><w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr><w:p><w:r><w:t>합침</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p/></w:tc></w:tr>"
+        "<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:p><w:r><w:t>끝</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        "<w:p><w:r><w:t>그림 앞 </w:t></w:r><w:r><w:drawing><wp:inline><wp:extent cx=\"720000\" cy=\"360000\"/>"
+        "<wp:docPr id=\"1\" name=\"그림 1\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+        "<pic:pic><pic:blipFill><a:blip r:embed=\"rId9\"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>"
+        "</wp:inline></w:drawing></w:r></w:p>"
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"wps\"><w:drawing><wp:anchor>"
+        "<wp:positionH relativeFrom=\"column\"><wp:posOffset>360000</wp:posOffset></wp:positionH>"
+        "<wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>720000</wp:posOffset></wp:positionV>"
+        "<wp:extent cx=\"1080000\" cy=\"360000\"/><wp:docPr id=\"2\" name=\"Text Box 2\"/><a:graphic>"
+        "<a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:wsp>"
+        "<wps:spPr><a:prstGeom prst=\"roundRect\"/></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>상자 안</w:t>"
+        "</w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>"
+        "</mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>상자 안</w:t></w:r></w:p>"
+        "</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>"
+        "</w:body></w:document>";
+    put(dir / "tbl.docx", makeZip({{"word/document.xml", doc},
+                                   {"word/_rels/document.xml.rels",
+                                    "<Relationships><Relationship Id=\"rId9\" Target=\"media/image9.jpeg\"/></Relationships>"},
+                                   {"word/media/image9.jpeg", std::string(100, 'j')}}));
+    t = office::textOfFile((dir / "tbl.docx").string());
+    CHECK(t && *t ==
+                   "머리말\n"
+                   "▸ 표 1 · 3행 × 2열\n"
+                   "표 1 1행 1열: 가\n"
+                   "표 1 1행 2열: 나 / 다\n"
+                   "표 1 2행 1열: 합침\n"
+                   "표 1 3행 2열: 끝\n"
+                   "그림 앞 \n"
+                   "▸ 그림 \"그림 1\" · 글 안 · 크기 2.0×1.0cm · image9.jpeg 100B\n"
+                   "▸ 도형 \"Text Box 2\" · 둥근 직사각형 · 위치 1.0, 2.0cm · 크기 3.0×1.0cm\n"
+                   "도형 \"Text Box 2\" 글자: 상자 안\n");
+    if (t && !contains(*t, "머리말\n▸ 표 1")) std::printf("%s", t->c_str());
+    for (const char* f : {"shapes.pptx", "shapes2.pptx", "tbl.docx"}) fs::remove(dir / f);
+}
+
 static void testLiveFeed(const fs::path& dir) {
     LiveFeed feed;
     feed.reset(dir.string(), [](const std::string& rel) -> std::optional<std::string> {
@@ -535,6 +657,7 @@ int main() {
     r.resetBaseline();
 
     testOffice(dir);
+    testOfficeShapes(dir);
     testLiveFeed(dir);
     testLog(dir);
     r.loadIgnore();

@@ -1263,7 +1263,9 @@ void MainWindow::renderDiff(const std::string& rel, char status, const std::opti
     cf.setFontWeight(QFont::Bold);
     cur.setCharFormat(cf);
     cur.insertText(q(rel) + QString("    +%1  −%2").arg(added).arg(removed) +
-                   (added + removed == 0 ? "   (내용 같음)" : "") + (isDoc ? "   · 문서 안의 글자를 비교" : ""));
+                   (added + removed == 0 ? (isDoc ? "   (글자 · 도형 · 표는 그대로예요. 서식만 바뀐 것 같아요)" : "   (내용 같음)")
+                                         : "") +
+                   (isDoc ? "   · 문서 안의 글자 · 도형 · 그림 · 표를 비교 (▸ 줄이 개체)" : ""));
     cf.setFontWeight(QFont::Normal);
 
     // 보여 줄 줄 고르기: 바뀐 줄 앞뒤 3줄만 두고, 그 사이 안 바뀐 줄은 "⋯ N줄 같음" 한 줄로 접는다
