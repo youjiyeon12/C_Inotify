@@ -22,7 +22,7 @@ std::optional<std::string> readFile(const fs::path& p) {
     ss << in.rdbuf();
     return ss.str();
 }
-// 읽지 않아도 내용 비교를 못 하는 게 뻔한 파일 (기준 잡을 때 크기·시각만 기록해서 큰 폴더를 빨리 훑는다)
+// 내용(줄) 비교를 못 하는 게 뻔한 파일 (기준 내용으로 담아 두지 않는다. 해시는 잰다)
 bool obviousBinary(const std::string& rel) {
     static const char* kExt[] = {".o",   ".a",    ".so",  ".obj", ".exe", ".dll", ".class", ".jar", ".pyc",
                                  ".png", ".jpg",  ".jpeg", ".gif", ".webp", ".ico", ".bmp",  ".mp3", ".mp4",
@@ -43,8 +43,8 @@ std::string metaHash(uintmax_t size, fs::file_time_type mtime) {
 
 // 폴더를 훑어 스냅샷을 만든다. Tracker 상태를 건드리지 않아서 다른 스레드에서 돌려도 된다.
 // 크기 · 수정 시각이 그대로인 파일은 다시 읽지 않고 지난번 해시를 쓴다 (git의 index와 같은 방식).
-// 기준을 잡을 때(keepBase)는 내용을 담아 둬야 하니 한도 안의 텍스트 파일은 읽고,
-// 한도를 다 썼거나 뻔한 바이너리면 읽지 않고 크기·시각만 기록한다 (홈처럼 큰 폴더도 빨리 끝나게)
+// 기준을 잡을 때(keepBase)는 한도 안의 텍스트 파일 내용을 담아 두고,
+// 한도를 다 썼거나 뻔한 바이너리면 내용은 안 담고 해시만 잰다. kHashLimit보다 큰 파일만 크기·시각으로 비교한다
 // prefix가 있으면 root/prefix 아래만 훑고, 경로는 root 기준(prefix/…)으로 적는다 (빼던 폴더를 나중에 넣을 때)
 Tracker::Baseline scanTree(const fs::path& root, const std::string& prefix, const std::vector<std::string>& ignore,
                            const std::unordered_map<std::string, Tracker::CacheEntry>& oldCache, bool keepBase,
@@ -127,9 +127,11 @@ Tracker::Baseline scanTree(const fs::path& root, const std::string& prefix, cons
             }
             std::string hash;
             bool meta = false;
-            if (size > hashLimit || (noKeep && *noKeep != NoBefore::TooBig)) {
-                // 아주 큰 파일(커지는 로그 등)이나 담아 둘 수 없는 파일은 통째로 읽지 않는다.
-                // 크기나 수정 시각이 바뀌면 "고쳐짐"
+            if (size > hashLimit) {
+                // 아주 큰 파일(커지는 로그 등)은 통째로 읽지 않는다. 크기나 수정 시각이 바뀌면 "고쳐짐".
+                // 그 밖의 파일은 내용을 담아 두지 않더라도(바이너리 · 한도 초과) 읽어서 해시는 잰다:
+                // 시각만 바뀐 파일(touch, 같은 내용으로 덮어쓰기)을 "고쳐짐"으로 잘못 보이지 않게.
+                // 기준 잡기는 따로 도는 스레드라 조금 느려져도 화면은 멈추지 않는다
                 hash = metaHash(size, mtime);
                 meta = true;
             } else {
@@ -258,6 +260,14 @@ bool Tracker::narrowTo(const std::string& sub, std::string* err) {
         if (!k.empty() && k.back() == '/') k.pop_back();
         it = isIgnored(k) ? base_.erase(it) : std::next(it);
     }
+    return true;
+}
+
+bool Tracker::relocate(const std::string& newRoot) {
+    std::error_code ec;
+    fs::path r = fs::canonical(newRoot, ec);
+    if (ec || !fs::is_directory(r)) return false;
+    root_ = r;
     return true;
 }
 

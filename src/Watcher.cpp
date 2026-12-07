@@ -45,6 +45,12 @@ bool Watcher::start(const std::string& root) {
         LOG_ERROR("감시 시작 실패 %s: %s", root.c_str(), e.c_str());
         return false;
     }
+    // 감시 폴더 자신은 지워짐 · 옮겨짐도 받는다 (같은 wd에 받을 이벤트만 늘림. 하위 폴더는 상위의 삭제 · 이동으로 충분)
+    rootWd_ = inotify_add_watch(fd_, root_.c_str(), kMask | IN_DELETE_SELF | IN_MOVE_SELF);
+    // 상위 폴더에서는 이름 바꾸기만 받는다: 감시 폴더 이름이 바뀌면 새 이름을 알아내서 따라간다
+    const std::string parent = fs::path(root_).parent_path().string();
+    if (root_ != "/" && !parent.empty())
+        parentWd_ = inotify_add_watch(fd_, parent.c_str(), IN_MOVED_FROM | IN_MOVED_TO | IN_ONLYDIR | IN_DONT_FOLLOW);
     LOG_INFO("감시 시작 %s (폴더 %zu개)", root_.c_str(), wdPath_.size());
     if (!err_.empty()) LOG_WARN("%s", err_.c_str());
     return true;
@@ -56,6 +62,10 @@ void Watcher::stop() {
         close(fd_);  // 닫으면 커널이 watch를 전부 정리한다
     }
     fd_ = -1;
+    rootWd_ = parentWd_ = -1;
+    rootMoveCookie_ = 0;
+    expectSelfMove_ = false;
+    rootChange_ = {};
     wdPath_.clear();
     files_.clear();
     replacing_.clear();
@@ -65,6 +75,12 @@ std::string Watcher::takeError() {
     std::string e;
     e.swap(err_);
     return e;
+}
+
+Watcher::RootChange Watcher::takeRootChange() {
+    RootChange c = rootChange_;
+    rootChange_ = {};
+    return c;
 }
 
 long long Watcher::countEntries(const std::string& root, long long limit) {
@@ -208,6 +224,11 @@ std::vector<FsEvent> Watcher::readEvents() {
     // 무시 대상 이름(임시 파일 lu123.tmp 등)에서 옮겨 나간 cookie: 진짜 이름으로 들어오면 "저장"이다
     std::unordered_set<uint32_t> ignoredFrom;
     alignas(inotify_event) char buf[64 * 1024];
+    // 감시 폴더 자신에게 생긴 일
+    bool rootDeleted = false, rootMoved = false;
+    std::string renamedTo;  // 같은 상위 폴더 안에서 바뀐 새 이름 (절대 경로)
+    const std::string parentPath = fs::path(root_).parent_path().string();
+    const std::string rootName = fs::path(root_).filename().string();
 
     for (;;) {
         ssize_t n = read(fd_, buf, sizeof buf);
@@ -220,7 +241,24 @@ std::vector<FsEvent> Watcher::readEvents() {
                 out.push_back({EventKind::Overflow, "", "", false});
                 continue;
             }
+            if (parentWd_ >= 0 && ev->wd == parentWd_) {  // 상위 폴더: 감시 폴더의 이름 바뀜만 본다
+                if (ev->mask & IN_IGNORED) parentWd_ = -1;
+                else if (ev->len > 0 && (ev->mask & IN_MOVED_FROM) && rootName == ev->name)
+                    rootMoveCookie_ = ev->cookie;
+                else if (ev->len > 0 && (ev->mask & IN_MOVED_TO) && rootMoveCookie_ && ev->cookie == rootMoveCookie_) {
+                    renamedTo = (parentPath == "/" ? "" : parentPath) + "/" + ev->name;
+                    rootMoveCookie_ = 0;
+                }
+                continue;
+            }
+            if (ev->wd == rootWd_ && (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF))) {
+                if (ev->mask & IN_DELETE_SELF) rootDeleted = true;
+                else if (expectSelfMove_) expectSelfMove_ = false;  // 이미 따라간 이름 바뀜
+                else rootMoved = true;
+                continue;
+            }
             if (ev->mask & IN_IGNORED) {  // 폴더가 지워져 커널이 watch를 뗐다
+                if (ev->wd == rootWd_) rootDeleted = true;
                 wdPath_.erase(ev->wd);
                 continue;
             }
@@ -320,6 +358,18 @@ std::vector<FsEvent> Watcher::readEvents() {
         if (e.isDir) forgetDir(absOf(e.fromPath));
         forgetKnown(e.fromPath);
         out.push_back({EventKind::Deleted, e.fromPath, "", e.isDir});
+    }
+
+    if (!renamedTo.empty() && !rootDeleted) {
+        // 같은 상위 폴더 안에서 이름만 바뀜: watch는 그대로 살아 있으니 경로만 새 이름으로 (상대 경로는 그대로)
+        LOG_INFO("감시 폴더 이름 바뀜 %s -> %s", root_.c_str(), renamedTo.c_str());
+        renameDir(root_, renamedTo);
+        root_ = renamedTo;
+        rootChange_ = {RootChange::Renamed, renamedTo};
+        expectSelfMove_ = !rootMoved;  // MOVE_SELF가 다음 묶음에 오면 무시
+    } else if (rootDeleted || rootMoved) {
+        LOG_WARN("감시 폴더가 %s %s", rootDeleted ? "지워짐" : "다른 곳으로 옮겨짐", root_.c_str());
+        rootChange_ = {RootChange::Gone, ""};
     }
     static const char* const kName[] = {"생성", "수정", "삭제", "이동", "넘침"};
     for (auto& e : out) {

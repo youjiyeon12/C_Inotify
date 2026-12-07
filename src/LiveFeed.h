@@ -34,6 +34,7 @@ public:
     // 감시 폴더와 "기준 내용"을 알려 준다 (이전 상태를 기억 못 한 파일은 기준 내용과 비교). 기억은 비운다
     void reset(const std::string& root, std::function<std::optional<std::string>(const std::string&)> baseline);
     void clearMemory();  // 기준을 다시 잡을 때
+    void setRoot(const std::string& root) { root_ = root; }  // 감시 폴더 이름이 바뀌었을 때 (기억은 그대로)
     // 이벤트 묶음을 넣으면 화면에 올릴(또는 고칠) 줄을 돌려준다. nowMs: 지금 시각(밀리초)
     std::vector<FeedItem> add(const std::vector<FsEvent>& events, int64_t nowMs);
 
