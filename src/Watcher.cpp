@@ -47,10 +47,12 @@ bool Watcher::start(const std::string& root) {
     }
     // 감시 폴더 자신은 지워짐 · 옮겨짐도 받는다 (같은 wd에 받을 이벤트만 늘림. 하위 폴더는 상위의 삭제 · 이동으로 충분)
     rootWd_ = inotify_add_watch(fd_, root_.c_str(), kMask | IN_DELETE_SELF | IN_MOVE_SELF);
-    // 상위 폴더에서는 이름 바꾸기만 받는다: 감시 폴더 이름이 바뀌면 새 이름을 알아내서 따라간다
+    // 상위 폴더에서는 이름 바꾸기만 받는다: 감시 폴더 이름이 바뀌면 새 이름을 알아내서 따라간다.
+    // 상위 폴더 자신이 옮겨지면(MOVE_SELF) 감시 폴더 경로도 없어진 것 (감시 폴더에는 아무 이벤트도 안 온다)
     const std::string parent = fs::path(root_).parent_path().string();
     if (root_ != "/" && !parent.empty())
-        parentWd_ = inotify_add_watch(fd_, parent.c_str(), IN_MOVED_FROM | IN_MOVED_TO | IN_ONLYDIR | IN_DONT_FOLLOW);
+        parentWd_ = inotify_add_watch(fd_, parent.c_str(),
+                                      IN_MOVED_FROM | IN_MOVED_TO | IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW);
     LOG_INFO("감시 시작 %s (폴더 %zu개)", root_.c_str(), wdPath_.size());
     if (!err_.empty()) LOG_WARN("%s", err_.c_str());
     return true;
@@ -225,7 +227,7 @@ std::vector<FsEvent> Watcher::readEvents() {
     std::unordered_set<uint32_t> ignoredFrom;
     alignas(inotify_event) char buf[64 * 1024];
     // 감시 폴더 자신에게 생긴 일
-    bool rootDeleted = false, rootMoved = false;
+    bool rootDeleted = false, rootMoved = false, parentMoved = false;
     std::string renamedTo;  // 같은 상위 폴더 안에서 바뀐 새 이름 (절대 경로)
     const std::string parentPath = fs::path(root_).parent_path().string();
     const std::string rootName = fs::path(root_).filename().string();
@@ -243,6 +245,7 @@ std::vector<FsEvent> Watcher::readEvents() {
             }
             if (parentWd_ >= 0 && ev->wd == parentWd_) {  // 상위 폴더: 감시 폴더의 이름 바뀜만 본다
                 if (ev->mask & IN_IGNORED) parentWd_ = -1;
+                else if (ev->mask & IN_MOVE_SELF) parentMoved = true;
                 else if (ev->len > 0 && (ev->mask & IN_MOVED_FROM) && rootName == ev->name)
                     rootMoveCookie_ = ev->cookie;
                 else if (ev->len > 0 && (ev->mask & IN_MOVED_TO) && rootMoveCookie_ && ev->cookie == rootMoveCookie_) {
@@ -360,15 +363,17 @@ std::vector<FsEvent> Watcher::readEvents() {
         out.push_back({EventKind::Deleted, e.fromPath, "", e.isDir});
     }
 
-    if (!renamedTo.empty() && !rootDeleted) {
+    if (!renamedTo.empty() && !rootDeleted && !parentMoved) {
         // 같은 상위 폴더 안에서 이름만 바뀜: watch는 그대로 살아 있으니 경로만 새 이름으로 (상대 경로는 그대로)
         LOG_INFO("감시 폴더 이름 바뀜 %s -> %s", root_.c_str(), renamedTo.c_str());
         renameDir(root_, renamedTo);
         root_ = renamedTo;
         rootChange_ = {RootChange::Renamed, renamedTo};
         expectSelfMove_ = !rootMoved;  // MOVE_SELF가 다음 묶음에 오면 무시
-    } else if (rootDeleted || rootMoved) {
-        LOG_WARN("감시 폴더가 %s %s", rootDeleted ? "지워짐" : "다른 곳으로 옮겨짐", root_.c_str());
+    } else if (rootDeleted || rootMoved || parentMoved) {
+        // shortcut: 상위의 상위(조부모 이상)가 옮겨지는 것까지는 보지 않는다
+        LOG_WARN("감시 폴더가 %s %s",
+                 rootDeleted ? "지워짐" : parentMoved ? "상위 폴더째 옮겨짐" : "다른 곳으로 옮겨짐", root_.c_str());
         rootChange_ = {RootChange::Gone, ""};
     }
     static const char* const kName[] = {"생성", "수정", "삭제", "이동", "넘침"};

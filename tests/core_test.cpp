@@ -493,6 +493,13 @@ static void testRootChange() {
     fs::rename(base / "other", base / "other2");
     drain(w);
     CHECK(w.takeRootChange().kind == Watcher::RootChange::None);
+
+    // 5) 상위 폴더째 옮김 → 감시 폴더에는 이벤트가 안 오지만 상위 폴더의 MOVE_SELF로 사라짐
+    put(base / "pp/r/k.txt", "k\n");
+    CHECK(w.start((base / "pp/r").string()));
+    fs::rename(base / "pp", base / "pq");
+    drain(w);
+    CHECK(w.takeRootChange().kind == Watcher::RootChange::Gone);
     w.stop();
 
     // Tracker도 새 이름으로 옮기면 기준 · 변경사항이 그대로
